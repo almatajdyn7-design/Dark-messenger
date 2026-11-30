@@ -1,0 +1,19 @@
+{
+  "appId": "app.darkmessenger.client",
+  "appName": "DARK MESSENGER",
+  "webDir": "www",
+  "backgroundColor": "#050806",
+  "android": {
+    "allowMixedContent": false,
+    "webContentsDebuggingEnabled": false
+  },
+  "server": {
+    "androidScheme": "https"
+  },
+  "plugins": {
+    "LocalNotifications": {
+      "smallIcon": "ic_stat_dark",
+      "iconColor": "#39FF88"
+    }
+  }
+}

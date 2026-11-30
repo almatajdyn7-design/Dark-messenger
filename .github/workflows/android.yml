@@ -1,0 +1,71 @@
+name: Build Android APK
+
+# Builds the DARK MESSENGER app on GitHub's servers. Nothing secret is stored in the repository:
+#   - the server address is a repository *variable* (Settings -> Secrets and variables -> Actions -> Variables) named DM_SERVER_URL
+#   - the optional release keystore lives in repository *secrets* (see docs/ANDROID.md)
+on:
+  workflow_dispatch:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: read
+
+jobs:
+  apk:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    defaults:
+      run:
+        working-directory: mobile
+    env:
+      DM_SERVER_URL: ${{ vars.DM_SERVER_URL }}
+      DM_VERSION_CODE: ${{ github.run_number }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: mobile/package-lock.json
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 21
+      - name: Install
+        run: npm ci
+      - name: Copy the web client and sync Capacitor
+        run: npm run sync
+      - name: Firebase config for push (only if the secret is set)
+        env:
+          GS_B64: ${{ secrets.GOOGLE_SERVICES_JSON_B64 }}
+        run: |
+          if [ -n "$GS_B64" ]; then echo "$GS_B64" | base64 -d > android/app/google-services.json; echo "push enabled in this build"; else echo "no google-services.json: the app is built without push"; fi
+      - name: Debug APK (installs on any phone, signed with the debug key)
+        run: ./gradlew assembleDebug
+        working-directory: mobile/android
+      - name: Release keystore (only if secrets are set)
+        id: ks
+        env:
+          KS_B64: ${{ secrets.DM_KEYSTORE_BASE64 }}
+        run: |
+          if [ -n "$KS_B64" ]; then
+            echo "$KS_B64" | base64 -d > "$RUNNER_TEMP/release.jks"
+            echo "path=$RUNNER_TEMP/release.jks" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Release APK (signed, only when the keystore secrets exist)
+        if: steps.ks.outputs.path != ''
+        env:
+          DM_KEYSTORE_PATH: ${{ steps.ks.outputs.path }}
+          DM_KEYSTORE_PASSWORD: ${{ secrets.DM_KEYSTORE_PASSWORD }}
+          DM_KEY_ALIAS: ${{ secrets.DM_KEY_ALIAS }}
+          DM_KEY_PASSWORD: ${{ secrets.DM_KEY_PASSWORD }}
+        run: ./gradlew assembleRelease bundleRelease
+        working-directory: mobile/android
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dark-messenger-apk
+          path: |
+            mobile/android/app/build/outputs/apk/**/*.apk
+            mobile/android/app/build/outputs/bundle/**/*.aab
+          if-no-files-found: error

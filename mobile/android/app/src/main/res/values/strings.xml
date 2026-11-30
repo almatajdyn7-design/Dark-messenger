@@ -1,0 +1,7 @@
+<?xml version='1.0' encoding='utf-8'?>
+<resources>
+    <string name="app_name">DARK MESSENGER</string>
+    <string name="title_activity_main">DARK MESSENGER</string>
+    <string name="package_name">app.darkmessenger.client</string>
+    <string name="custom_url_scheme">app.darkmessenger.client</string>
+</resources>

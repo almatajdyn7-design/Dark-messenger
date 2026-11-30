@@ -1,0 +1,27 @@
+{
+  "name": "dark-messenger",
+  "version": "0.3.0",
+  "description": "DARK MESSENGER: server (Node.js, PostgreSQL), web client and Android app",
+  "private": true,
+  "license": "UNLICENSED",
+  "main": "server.js",
+  "engines": {
+    "node": ">=20"
+  },
+  "scripts": {
+    "start": "node server.js",
+    "test": "node test/integration.js",
+    "migrate": "node scripts/migrate.js",
+    "dev": "node --env-file=.env server.js",
+    "e2e": "node test/e2e.js",
+    "e2e:gifts": "node test/e2e-gifts-calls.js"
+  },
+  "dependencies": {
+    "express": "^5.3.0",
+    "pg": "^8.23.1",
+    "ws": "^8.18.0"
+  },
+  "devDependencies": {
+    "playwright": "^1.63.0"
+  }
+}
