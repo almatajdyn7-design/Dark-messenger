@@ -65,6 +65,7 @@
   };
 
   /* ---------------- opening / closing ---------------- */
+  DM.cur = () => V;
   DM.openChat = (id) => { DM.chatPushed = true; location.hash = '#/chat/' + id; };
   DM.closeChat = () => { if (DM.chatPushed && history.length > 1) history.back(); else location.replace('#/' + DM.tab); };
   DM.hideChat = function () {
@@ -169,8 +170,8 @@
     if (!V) return;
     const c = V.chat; if (!c) return;
     V.title.textContent = c.title || 'Чат';
-    V.callBtns.hidden = !(c.type === 'dm' && c.peer && !c.blocked && DM.callsSupported());
-    const gb = V.composer.querySelector('.giftbtn'); if (gb) gb.hidden = !(c.type === 'dm' && c.peer);
+    V.callBtns.hidden = !(c.type === 'dm' && c.peer && !c.peer.is_bot && !c.blocked && !c.secret && DM.callsSupported());
+    const gb = V.composer.querySelector('.giftbtn'); if (gb) gb.hidden = !(c.type === 'dm' && c.peer && !c.peer.is_bot);
     DM.clear(V.headAva).replaceWith(V.headAva = DM.avatar(c.type === 'dm' ? c.peer : { display_name: c.title }, 'sm'));
     const ty = DM.typing[c.id];
     let s;
@@ -178,6 +179,7 @@
     else if (c.type === 'dm') s = DM.lastSeen(c.peer);
     else s = c.members_count + (c.type === 'channel' ? ' подписчиков' : ' участников');
     V.sub.textContent = s;
+    if (DM.onHeader) DM.onHeader(V, c);
   }
   DM.refreshChatHeader = () => { if (V) { const c = DM.chats.find((x) => x.id === V.id); if (c) Object.assign(V.chat, c); renderHeader(); } };
 
@@ -203,8 +205,9 @@
   function bubble(m) {
     const mine = m.sender.id === DM.me.id, chat = V.chat;
     const el = h('div', { class: 'msg ' + (mine ? 'out' : 'in'), 'data-id': m.id });
-    if (!mine && chat.type !== 'dm') el.appendChild(h('div', { class: 'who' }, m.sender.display_name, ' ', DM.rankPill(m.sender)));
+    if (!mine && chat.type !== 'dm') el.appendChild(h('div', { class: 'who' }, m.sender.display_name, ' ', DM.rankPill(m.sender), m.sender.is_bot ? h('span', { class: 'botpill' }, 'BOT') : null));
     if (m.kind === 'call') return callLine(m);
+    if (m.kind === 'sys') return h('div', { class: 'sysmsg sysline' }, m.text);
     const b = h('div', { class: 'bub' + (m.kind === 'gift' ? ' giftbub' : '') + (m.pending ? ' pending' : '') + (m.failed ? ' failed' : ''), onclick: () => (m.pending ? null : m.failed ? failedMenu(m) : msgMenu(m)) });
     if (m.forward_from) b.appendChild(h('div', { class: 'fwd' }, 'Переслано от ' + m.forward_from));
     if (m.reply) b.appendChild(h('div', { class: 'q' }, h('b', null, m.reply.name), m.reply.deleted ? 'Сообщение удалено' : (m.reply.text || 'Вложение')));
@@ -218,7 +221,7 @@
     }
     if (m.kind === 'gift' && m.gift) b.appendChild(DM.giftCard(m.gift, m));
     if (m.text) b.appendChild(h('div', null, m.text));
-    const foot = h('div', { class: 'foot' }, m.edited_at ? 'изменено' : null, DM.fmtTime(m.created_at));
+    const foot = h('div', { class: 'foot' }, m.edited_at ? 'изменено' : null, m.expires_at ? h('span', { class: 'ttl', title: 'Исчезнет' }, '⏱') : null, DM.fmtTime(m.created_at));
     if (mine) {
       // sending → sent → delivered → read
       let tick = '✓', cls = 'ck', tip = 'Отправлено';
@@ -355,21 +358,22 @@
   async function react(m, emoji) { try { await DM.post('/messages/' + m.id + '/react', { emoji }); } catch (e) { DM.toast(DM.errText(e)); } }
 
   function msgMenu(m) {
-    const c = V.chat, mine = m.sender.id === DM.me.id, admin = c.my_role === 'owner' || c.my_role === 'admin';
+    const c = V.chat, mine = m.sender.id === DM.me.id, admin = c.my_role === 'owner' || c.my_role === 'admin', modr = c.my_role === 'moderator';
     const canWrite = !(c.type === 'channel' && !admin) && !(c.type === 'dm' && c.blocked);
     const sh = DM.sheet(null, h('div', null,
       h('div', { class: 'emojis' }, EMOJI.map((e) => h('button', { type: 'button', onclick: () => { sh.close(); react(m, e); } }, e))),
       canWrite ? DM.option('Ответить', () => { sh.close(); setReply(m); }) : null,
-      m.text && m.kind !== 'gift' ? DM.option('Копировать текст', async () => { sh.close(); try { await navigator.clipboard.writeText(m.text); DM.toast('Скопировано'); } catch (e) { DM.toast('Не удалось скопировать'); } }) : null,
-      m.kind !== 'gift' ? DM.option('Переслать', () => { sh.close(); forwardTo(m); }) : null,
+      m.text && m.kind !== 'gift' && !c.secret ? DM.option('Копировать текст', async () => { sh.close(); try { await navigator.clipboard.writeText(m.text); DM.toast('Скопировано'); } catch (e) { DM.toast('Не удалось скопировать'); } }) : null,
+      m.kind !== 'gift' && !c.secret ? DM.option('Переслать', () => { sh.close(); forwardTo(m); }) : null,
       m.kind === 'gift' && m.gift ? DM.option('Открыть подарок', () => { sh.close(); DM.giftSheet(m.gift.id); }) : null,
       (c.type === 'dm' || admin) ? DM.option(c.pinned && c.pinned.id === m.id ? 'Открепить' : 'Закрепить', async () => {
         sh.close();
         try { await DM.post('/chats/' + V.id + '/pin', { message_id: c.pinned && c.pinned.id === m.id ? null : m.id }); } catch (e) { DM.toast(DM.errText(e)); }
       }) : null,
       mine && m.text !== undefined && m.kind !== 'gift' ? DM.option('Изменить', () => { sh.close(); setEdit(m); }) : null,
-      (mine || (c.type !== 'dm' && admin)) ? DM.option('Удалить', async () => { sh.close(); try { await DM.del('/messages/' + m.id); V.msgs = V.msgs.filter((x) => x.id !== m.id); renderMsgs(false); DM.refreshChats(); } catch (e) { DM.toast(DM.errText(e)); } }, 'bad') : null,
-      !mine ? DM.option('Пожаловаться', () => { sh.close(); DM.askText('Жалоба на сообщение', 'Что не так?', 'Отправить', async (reason) => { await DM.post('/messages/' + m.id + '/report', { reason }); DM.toast('Жалоба отправлена'); }); }, 'bad') : null));
+      (mine || (c.type !== 'dm' && (admin || modr))) ? DM.option('Удалить', async () => { sh.close(); try { await DM.del('/messages/' + m.id); V.msgs = V.msgs.filter((x) => x.id !== m.id); renderMsgs(false); DM.refreshChats(); } catch (e) { DM.toast(DM.errText(e)); } }, 'bad') : null,
+      !mine && m.kind !== 'sys' ? DM.option('🚩 Пожаловаться', () => { sh.close(); DM.reportDialog('message', m.id, 'сообщение'); }, 'bad') : null,
+      !mine && c.type !== 'dm' && ['owner', 'admin', 'moderator'].includes(c.my_role) && m.kind !== 'sys' ? DM.option('Модерация автора…', () => { sh.close(); DM.modMenu(c, Object.assign({ role: 'member' }, m.sender), () => {}); }) : null));
   }
 
   function forwardTo(m) {
@@ -400,10 +404,11 @@
       } }, 'Сохранить'));
       content.appendChild(err);
       if (admin) content.appendChild(h('button', { class: 'btn block', type: 'button', onclick: () => addMember(c, async () => { const d = await DM.get('/chats/' + c.id); Object.assign(c, d.chat); draw(); }) }, 'Добавить участника'));
+      DM.chatStaffBlock(c, content, async () => { const d = await DM.get('/chats/' + c.id); Object.assign(c, d.chat); draw(); });
       content.appendChild(h('div', { class: 'sec' }, 'Участники'));
       (c.members || []).forEach((u) => content.appendChild(h('button', { class: 'row', type: 'button', onclick: () => memberMenu(c, u, owner, admin, async () => { const d = await DM.get('/chats/' + c.id); Object.assign(c, d.chat); draw(); }) },
         DM.avatar(u, 'sm'), h('div', { class: 'meta' }, h('b', null, h('span', { class: 't' }, u.display_name), DM.rankPill(u)), h('small', null, '@' + u.username)),
-        u.role !== 'member' ? h('span', { class: 'pill' }, u.role === 'owner' ? 'владелец' : 'админ') : null)));
+        u.role !== 'member' ? h('span', { class: 'pill' }, u.role === 'owner' ? 'владелец' : u.role === 'moderator' ? 'модератор' : 'админ') : null)));
       if (!owner) content.appendChild(h('button', { class: 'btn danger block', type: 'button', onclick: async () => { try { await DM.post('/chats/' + c.id + '/leave'); sh.close(); DM.closeChat(); DM.refreshChats(); } catch (e) { DM.toast(DM.errText(e)); } } }, 'Покинуть'));
       else content.appendChild(h('button', { class: 'btn danger block', type: 'button', onclick: () => confirmSheet('Удалить «' + c.title + '» для всех?', async () => { await DM.del('/chats/' + c.id); sh.close(); DM.closeChat(); DM.refreshChats(); }) }, 'Удалить навсегда'));
     };
@@ -416,6 +421,7 @@
 
   function memberMenu(c, u, owner, admin, after) {
     if (u.id === DM.me.id) return DM.userCard(u.id);
+    if (['owner', 'admin', 'moderator'].includes(c.my_role)) return DM.modMenu(c, u, after);
     const sh = DM.sheet(u.display_name, h('div', null,
       DM.option('Профиль', () => { sh.close(); DM.userCard(u.id); }),
       owner && u.role !== 'owner' ? DM.option(u.role === 'admin' ? 'Снять админа' : 'Сделать админом', async () => { try { await DM.patch('/chats/' + c.id + '/members/' + u.id, { role: u.role === 'admin' ? 'member' : 'admin' }); sh.close(); after(); } catch (e) { DM.toast(DM.errText(e)); } }) : null,
@@ -455,18 +461,20 @@
     const draw = () => {
       DM.clear(content);
       content.appendChild(h('div', { style: 'display:flex;flex-direction:column;align-items:center;gap:6px;text-align:center' },
-        DM.avatar(u, 'big'), h('b', { style: 'font-size:20px' }, u.display_name, ' ', DM.rankPill(u)), h('small', { style: 'color:var(--muted)' }, '@' + u.username + ' · ' + DM.lastSeen(u)),
-        u.status_text ? h('div', { style: 'color:var(--accent)' }, u.status_text) : null, u.bio ? h('div', { style: 'color:var(--fg);opacity:.85' }, u.bio) : null));
+        DM.avatar(u, 'big'), h('b', { style: 'font-size:20px' }, u.display_name, ' ', DM.rankPill(u), u.is_bot ? h('span', { class: 'botpill' }, 'BOT') : null), h('small', { style: 'color:var(--muted)' }, '@' + u.username + ' · ' + DM.lastSeen(u)),
+        DM.statusLine(u) || (u.status_text ? h('div', { style: 'color:var(--accent)' }, u.status_text) : null), u.bio ? h('div', { style: 'color:var(--fg);opacity:.85' }, u.bio) : null));
+      const ex = h('div', { class: 'stack' }); content.appendChild(ex); DM.userExtras(ex, u);
       if (self) return;
       content.appendChild(h('button', { class: 'btn solid block', type: 'button', onclick: () => { sh.close(); DM.openUserChat(u.id); } }, 'Написать'));
-      content.appendChild(h('button', { class: 'btn block', type: 'button', onclick: () => { sh.close(); DM.giftFlow(u); } }, '🎁 Подарить подарок'));
+      if (!u.is_bot) content.appendChild(h('button', { class: 'btn block', type: 'button', onclick: () => { sh.close(); DM.startSecret(u.id); } }, '🔒 Секретный чат'));
+      if (!u.is_bot) content.appendChild(h('button', { class: 'btn block', type: 'button', onclick: () => { sh.close(); DM.giftFlow(u); } }, '🎁 Подарить подарок'));
       const col = h('div'); content.appendChild(col); DM.userCollection(col, u.id);
       const act = async (fn, msg) => { try { await fn(); const nd = await DM.get('/users/' + u.id); d = nd; draw(); if (msg) DM.toast(msg); DM.refreshChats(); } catch (e) { DM.toast(DM.errText(e)); } };
       if (d.contact === 'accepted') content.appendChild(h('button', { class: 'btn block', type: 'button', onclick: () => act(() => DM.del('/contacts/' + u.id), 'Удалён из контактов') }, 'Удалить из контактов'));
       else if (d.contact === 'pending') content.appendChild(h('button', { class: 'btn block', type: 'button', onclick: () => act(() => DM.del('/contacts/' + u.id), 'Заявка отменена') }, 'Отменить заявку'));
       else content.appendChild(h('button', { class: 'btn block', type: 'button', onclick: () => act(() => DM.post('/contacts/request', { user_id: u.id }), d.contact === 'incoming' ? 'Теперь вы друзья' : 'Заявка отправлена') }, d.contact === 'incoming' ? 'Принять заявку' : 'Добавить в друзья'));
       content.appendChild(h('button', { class: 'btn danger block', type: 'button', onclick: () => act(() => d.blocked ? DM.del('/blocks/' + u.id) : DM.post('/blocks/' + u.id), d.blocked ? 'Разблокирован' : 'Заблокирован') }, d.blocked ? 'Разблокировать' : 'Заблокировать'));
-      content.appendChild(h('button', { class: 'btn block', type: 'button', onclick: () => { sh.close(); DM.askText('Жалоба на пользователя', 'Что не так?', 'Отправить', async (reason) => { await DM.post('/users/' + u.id + '/report', { reason }); DM.toast('Жалоба отправлена'); }); } }, 'Пожаловаться'));
+      content.appendChild(h('button', { class: 'btn danger block', type: 'button', onclick: () => { sh.close(); DM.reportDialog('user', u.id, '@' + u.username); } }, '🚩 Пожаловаться'));
     };
     const sh = DM.sheet(null, content); draw();
   };

@@ -1,4 +1,4 @@
-:root{--bg:#050806;--s1:#0b110d;--s2:#111b14;--s3:#182419;--line:#1d3a27;--accent:#39ff7a;--accent-dim:#0f3d20;--accent-ink:#04140a;--fg:#e2efe6;--muted:#86a08f;--warn:#f2c14e;--bad:#ff5d5d;--info:#59c8ff;
+:root{--line2:#112017;--bg:#050806;--s1:#0b110d;--s2:#111b14;--s3:#182419;--line:#1d3a27;--accent:#39ff7a;--accent-dim:#0f3d20;--accent-ink:#04140a;--fg:#e2efe6;--muted:#86a08f;--warn:#f2c14e;--bad:#ff5d5d;--info:#59c8ff;
 --sat:env(safe-area-inset-top,0px);--sab:env(safe-area-inset-bottom,0px);--sal:env(safe-area-inset-left,0px);--sar:env(safe-area-inset-right,0px);
 color-scheme:dark}
 [data-accent=cyan]{--accent:#37e8ff;--accent-dim:#0c3a42}
@@ -45,7 +45,7 @@ select{width:auto}
 .note{font-size:12.5px;color:var(--muted);margin:6px 0 10px}
 .err{color:var(--bad);font-size:13px;min-height:18px;margin:6px 0}
 .stack{display:flex;flex-direction:column;gap:10px}
-.row{display:flex;align-items:center;gap:12px;width:100%;text-align:left;background:none;border:0;border-bottom:1px solid #112017;padding:11px 0}
+.row{display:flex;align-items:center;gap:12px;width:100%;text-align:left;background:none;border:0;border-bottom:1px solid var(--line2);padding:11px 0}
 button.row:hover{background:rgba(57,255,122,.04)}
 .ava{flex:none;width:46px;height:46px;border-radius:50%;display:grid;place-items:center;font-weight:700;font-size:17px;color:var(--accent);background:var(--accent-dim);border:1px solid var(--line);position:relative;overflow:hidden;background-size:cover;background-position:center}
 .ava.sm{width:32px;height:32px;font-size:13px}.ava.big{width:96px;height:96px;font-size:36px}
@@ -58,7 +58,7 @@ button.row:hover{background:rgba(57,255,122,.04)}
 .badge{min-width:20px;padding:2px 6px;border-radius:999px;background:var(--accent);color:var(--accent-ink);font-weight:700;text-align:center;font-size:12px}
 .sec{font-size:12px;letter-spacing:.1em;text-transform:uppercase;color:var(--muted);margin:16px 0 4px;font-weight:600}
 .group{background:var(--s1);border:1px solid var(--line);border-radius:16px;padding:2px 14px;margin-bottom:12px}
-.set{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:12px 0;border-bottom:1px solid #112017}
+.set{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:12px 0;border-bottom:1px solid var(--line2)}
 .set:last-child{border-bottom:0}
 .set small{display:block;color:var(--muted);font-size:12px}
 .switch{flex:none;width:46px;height:28px;border-radius:999px;border:1px solid var(--line);background:var(--s3);position:relative;padding:0}
@@ -147,7 +147,7 @@ button.card:hover,button.card[aria-pressed=true]{border-color:var(--accent);back
 .bars{display:flex;align-items:flex-end;gap:6px;height:110px;margin-top:8px}
 .bars div{flex:1;display:flex;flex-direction:column;justify-content:flex-end;align-items:center;gap:4px;height:100%;font-size:10px;color:var(--muted)}
 .bars i{display:block;width:100%;background:var(--accent);border-radius:4px 4px 0 0;min-height:2px}
-.logline{font:12px/1.4 ui-monospace,Menlo,Consolas,monospace;padding:7px 0;border-bottom:1px solid #112017;word-break:break-word}
+.logline{font:12px/1.4 ui-monospace,Menlo,Consolas,monospace;padding:7px 0;border-bottom:1px solid var(--line2);word-break:break-word}
 .logline em{color:var(--accent);font-style:normal}
 .chips{display:flex;flex-wrap:wrap;gap:6px}
 .chip{border:1px solid var(--line);border-radius:999px;padding:5px 11px;font-size:13px;background:var(--s1);color:var(--fg)}
@@ -225,7 +225,7 @@ nav.tabs button[aria-current=page]::before{content:"";position:absolute;top:-1px
 .bub.giftbub{background:transparent!important;border:0!important;padding:0;box-shadow:none}
 .gmini{display:flex;gap:8px;flex-wrap:wrap;margin-bottom:6px}
 .gmini button{border:0;background:none;padding:0}
-.kv{display:flex;justify-content:space-between;gap:12px;padding:10px 0;border-bottom:1px solid #112017;font-size:14px}
+.kv{display:flex;justify-content:space-between;gap:12px;padding:10px 0;border-bottom:1px solid var(--line2);font-size:14px}
 .kv:last-child{border-bottom:0}.kv span{color:var(--muted)}.kv b{text-align:right}
 .callbtns{display:flex}
 .giftbtn{color:var(--accent)}

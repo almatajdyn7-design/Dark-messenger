@@ -113,7 +113,7 @@ module.exports = function calls(ctx) {
     const mine = chat && await db.get('SELECT 1 FROM members WHERE chat_id=? AND user_id=?', [chatId, userId]);
     if (!chat || !other || !mine) return err(ws, 'not_member');
     const callee = await getUser(other.user_id);
-    if (!callee || callee.banned || !me || me.banned) return err(ws, 'not_found');
+    if (!callee || callee.banned || callee.is_bot || !me || me.banned) return err(ws, 'not_found');
     if (await isBlocked(callee.id, userId) || await isBlocked(userId, callee.id)) return err(ws, 'blocked');
     if (callee.priv_who_can_message === 'contacts' && !await isContact(callee.id, userId)) return err(ws, 'contacts_only');
     if (busy.has(userId)) return err(ws, 'already_in_call');

@@ -2,6 +2,7 @@
 // DARK coins, gifts and collectible items ("NFT" in the sense of unique numbered items inside the app).
 // Nothing here touches real money or a blockchain: coins are free, cannot be bought and cannot be cashed out.
 const crypto = require('crypto');
+const G = require('./progress');
 
 module.exports = function economy(ctx) {
   const { db, router, fail, limited, getUser, sendTo, isBlocked, isContact, createMessage, getOrCreateDm, audit, need, toId, now, P, hooks, envNum } = ctx;
@@ -10,6 +11,7 @@ module.exports = function economy(ctx) {
   const RESET_OFFSET_MIN = () => envNum('DAILY_RESET_OFFSET_MIN', 300);   // the "day" changes at local midnight; default UTC+5 (Almaty)
   const MARKET_FEE_PERCENT = () => envNum('MARKET_FEE_PERCENT', 5);       // coins taken out of the economy on every resale
   const MAX_PRICE = 100000;
+  const RARITIES = G.RARITIES;
   const SHAPES = ['bolt', 'screen', 'chip', 'shield', 'core', 'crown', 'orb', 'cube'];
 
   class Biz extends Error { constructor(code, status) { super(code); this.code = code; this.status = status || 400; } }
@@ -29,6 +31,9 @@ module.exports = function economy(ctx) {
     return r.coins;
   }
   const pushWallet = (userId, coins) => sendTo(userId, { t: 'wallet', coins });
+  // shared with social.js, moderation.js and bots.js
+  hooks.addCoins = addCoins; hooks.dayNum = dayNum; hooks.nextDayAt = nextDayAt; hooks.Biz = Biz; hooks.route = route; hooks.pushWallet = pushWallet;
+  const fire = (userId, kind, data) => { if (hooks.event) hooks.event(userId, kind, data); };
 
   /* ------------------------------------------------------------ rolling attributes */
   // [name, per-mille chance]. Rarer = smaller number. The server rolls them; clients can not influence the result.
@@ -51,7 +56,7 @@ module.exports = function economy(ctx) {
   }
 
   /* ------------------------------------------------------------ output shapes */
-  const typeOut = (t) => ({ id: t.id, slug: t.slug, name: t.name, descr: t.descr, shape: t.shape, hue: t.hue, price: t.price, upgrade_price: t.upgrade_price, supply: t.supply, minted: t.minted, left: t.supply == null ? null : t.supply - t.minted, active: t.active });
+  const typeOut = (t) => ({ id: t.id, slug: t.slug, rarity: t.rarity, rarity_label: G.RARITY_LABEL[t.rarity], name: t.name, descr: t.descr, shape: t.shape, hue: t.hue, price: t.price, upgrade_price: t.upgrade_price, supply: t.supply, minted: t.minted, left: t.supply == null ? null : t.supply - t.minted, active: t.active });
   const miniUser = (u) => u ? { id: u.id, username: u.username, display_name: u.display_name, has_avatar: !!u.avatar_file } : null;
   async function giftOut(id, withHistory) {
     const g = await db.get('SELECT * FROM gifts WHERE id=?', [id]);
@@ -70,25 +75,41 @@ module.exports = function economy(ctx) {
   hooks.giftOut = giftOut;
 
   /* ------------------------------------------------------------ wallet */
+  const streakOut = (u) => {
+    const today = dayNum();
+    const alive = u.last_daily_day === today || u.last_daily_day === today - 1;
+    const cur = alive ? u.streak : 0;
+    return { current: cur, best: u.best_streak, claimed_today: u.last_daily_day === today, at_risk: u.last_daily_day === today - 1, next_bonus: G.nextStreakBonus(cur), bonuses: G.STREAK_BONUS };
+  };
+  hooks.streakOut = streakOut;
   router.get('/wallet', route(async (req, res) => {
     const u = await getUser(req.user.id);
     const can = u.last_daily_day < dayNum();
     const ledger = await db.all('SELECT delta,balance_after,reason,ref,created_at FROM coin_ledger WHERE user_id=? ORDER BY id DESC LIMIT 30', [u.id]);
-    res.json({ coins: u.coins, daily: { amount: DAILY_COINS, can_claim: can, next_at: can ? null : nextDayAt() }, ledger });
+    res.json({ coins: u.coins, daily: { amount: DAILY_COINS, can_claim: can, next_at: can ? null : nextDayAt() }, streak: streakOut(u), ledger });
   }));
 
-  // One claim per calendar day. The UPDATE itself checks the day, so two parallel requests can not both pay out.
+  // One claim per calendar day. The row is locked, so two parallel requests can not both pay out.
+  // A streak continues when the previous claim was yesterday; a missed day starts it again from 1.
   router.post('/wallet/daily', route(async (req, res) => {
     if (limited('daily:' + req.user.id, 10, 60000)) throw new Biz('rate_limited', 429);
     const today = dayNum();
     const out = await db.tx(async (q) => {
-      const r = await q.get('UPDATE users SET last_daily_day=? WHERE id=? AND last_daily_day<? RETURNING id', [today, req.user.id, today]);
-      if (!r) return null;
-      return await addCoins(q, req.user.id, DAILY_COINS, 'daily', String(today));
+      const u = await q.get('SELECT last_daily_day, streak, best_streak FROM users WHERE id=? FOR UPDATE', [req.user.id]);
+      if (!u || u.last_daily_day >= today) return null;
+      const streak = u.last_daily_day === today - 1 ? u.streak + 1 : 1;
+      await q.run('UPDATE users SET last_daily_day=?, streak=?, best_streak=GREATEST(best_streak,?) WHERE id=?', [today, streak, streak, req.user.id]);
+      let coins = await addCoins(q, req.user.id, DAILY_COINS, 'daily', String(today));
+      const bonus = G.STREAK_BONUS[streak] || 0;
+      if (bonus) coins = await addCoins(q, req.user.id, bonus, 'streak_bonus', streak + ' days');
+      if (hooks.awardXp) await hooks.awardXp(q, req.user.id, G.XP.daily);
+      return { coins, streak, bonus };
     });
     if (out === null) throw new Biz('already_claimed', 409);
-    pushWallet(req.user.id, out);
-    res.json({ coins: out, added: DAILY_COINS, next_at: nextDayAt() });
+    pushWallet(req.user.id, out.coins);
+    fire(req.user.id, 'daily');
+    const nu = await getUser(req.user.id);
+    res.json({ coins: out.coins, added: DAILY_COINS, bonus: out.bonus, streak: streakOut(nu), next_at: nextDayAt() });
   }));
 
   /* ------------------------------------------------------------ catalogue */
@@ -100,7 +121,7 @@ module.exports = function economy(ctx) {
 
   // Who may receive a gift from `me`: the same rules as for a message.
   async function checkRecipient(me, to) {
-    if (!to || to.banned) throw new Biz('not_found', 404);
+    if (!to || to.banned || to.is_bot) throw new Biz('not_found', 404);
     if (await isBlocked(to.id, me.id) || await isBlocked(me.id, to.id)) throw new Biz('blocked', 403);
     if (to.priv_who_can_message === 'contacts' && !await isContact(to.id, me.id)) throw new Biz('contacts_only', 403);
   }
@@ -133,7 +154,8 @@ module.exports = function economy(ctx) {
       await q.run("INSERT INTO gift_events(gift_id,kind,from_user,to_user,price,created_at) VALUES(?, 'mint', ?, ?, ?, ?)", [g.id, req.user.id, to.id, t.price, now()]);
       return g;
     });
-    if (!toSelf) { try { await announceGift(req.user, to, gift.id, note); } catch (e) { console.error('[gifts] announce failed:', e.message); } }
+    if (!toSelf) { try { await announceGift(req.user, to, gift.id, note); } catch (e) { console.error('[gifts] announce failed:', e.message); } fire(req.user.id, 'gift_sent'); }
+    fire(to.id, 'gift_changed');
     pushWallet(req.user.id, (await getUser(req.user.id)).coins);
     res.json({ gift: await giftOut(gift.id), coins: (await getUser(req.user.id)).coins });
   }));
@@ -196,6 +218,7 @@ module.exports = function economy(ctx) {
     });
     const coins = (await getUser(req.user.id)).coins;
     pushWallet(req.user.id, coins);
+    fire(req.user.id, 'gift_changed');
     res.json({ gift: await giftOut(id, true), coins });
   }));
 
@@ -213,6 +236,7 @@ module.exports = function economy(ctx) {
       return g.id;
     });
     try { await announceGift(req.user, to, id, note); } catch (e) { console.error('[gifts] announce failed:', e.message); }
+    fire(req.user.id, 'gift_sent'); fire(to.id, 'gift_changed'); fire(req.user.id, 'gift_changed');
     res.json({ gift: await giftOut(id) });
   }));
 
@@ -261,6 +285,7 @@ module.exports = function economy(ctx) {
     const buyer = await getUser(req.user.id), seller = await getUser(sellerId);
     pushWallet(buyer.id, buyer.coins); pushWallet(seller.id, seller.coins);
     sendTo(seller.id, { t: 'gift_sold', gift_id: gid, buyer: miniUser(buyer) });
+    fire(buyer.id, 'gift_changed');
     res.json({ gift: await giftOut(gid, true), coins: buyer.coins });
   }));
 
@@ -272,9 +297,9 @@ module.exports = function economy(ctx) {
     const name = String(b.name || '').trim().slice(0, 40);
     const price = intIn(b.price, 1, MAX_PRICE), up = intIn(b.upgrade_price, 1, MAX_PRICE), hue = intIn(b.hue == null ? 130 : b.hue, 0, 360);
     const supply = b.supply == null || b.supply === '' ? null : intIn(b.supply, 1, 10000000);
-    if (!/^[a-z0-9_]{2,24}$/.test(slug) || !name || !price || !up || hue == null || !SHAPES.includes(b.shape) || (b.supply != null && b.supply !== '' && supply == null)) throw new Biz('bad_request', 400);
+    if (!/^[a-z0-9_]{2,24}$/.test(slug) || !name || !price || !up || hue == null || !SHAPES.includes(b.shape) || (b.rarity != null && !RARITIES.includes(b.rarity)) || (b.supply != null && b.supply !== '' && supply == null)) throw new Biz('bad_request', 400);
     let t;
-    try { t = await db.get('INSERT INTO gift_types(slug,name,descr,shape,hue,price,upgrade_price,supply,created_at) VALUES(?,?,?,?,?,?,?,?,?) RETURNING *', [slug, name, String(b.descr || '').slice(0, 140), b.shape, hue, price, up, supply, now()]); }
+    try { t = await db.get('INSERT INTO gift_types(slug,name,descr,shape,hue,price,upgrade_price,supply,rarity,created_at) VALUES(?,?,?,?,?,?,?,?,?,?) RETURNING *', [slug, name, String(b.descr || '').slice(0, 140), b.shape, hue, price, up, supply, b.rarity || 'common', now()]); }
     catch (e) { if (e.code === '23505') throw new Biz('slug_taken', 409); throw e; }
     await audit(req, 'gifts.type_create', { target: slug, details: 'price ' + price });
     res.json({ type: typeOut(t) });
@@ -289,7 +314,9 @@ module.exports = function economy(ctx) {
     if (b.supply !== undefined) { supply = b.supply === null || b.supply === '' ? null : intIn(b.supply, 1, 10000000); if (b.supply !== null && b.supply !== '' && (supply == null || supply < t.minted)) throw new Biz('bad_supply', 400); }
     const active = b.active == null ? t.active : !!b.active;
     if (!price || !up) throw new Biz('bad_request', 400);
-    const n = await db.get('UPDATE gift_types SET price=?, upgrade_price=?, supply=?, active=? WHERE id=? RETURNING *', [price, up, supply, active, id]);
+    const rarity = b.rarity == null ? t.rarity : b.rarity;
+    if (!RARITIES.includes(rarity)) throw new Biz('bad_request', 400);
+    const n = await db.get('UPDATE gift_types SET price=?, upgrade_price=?, supply=?, active=?, rarity=? WHERE id=? RETURNING *', [price, up, supply, active, rarity, id]);
     await audit(req, 'gifts.type_update', { target: t.slug, details: `price ${t.price}->${price}, upgrade ${t.upgrade_price}->${up}, supply ${t.supply}->${supply}, active ${t.active}->${active}` });
     res.json({ type: typeOut(n) });
   }));

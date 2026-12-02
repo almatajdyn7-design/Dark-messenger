@@ -7,9 +7,9 @@ android {
         applicationId "app.darkmessenger.client"
         minSdkVersion rootProject.ext.minSdkVersion
         targetSdkVersion rootProject.ext.targetSdkVersion
-        // set by the build (CI passes the run number); both can be overridden with environment variables⁷
-        versionName (System.getenv("DM_VERSION_NAME") ?: "0.3.0")
+        // set by the build (CI passes the run number); both can be overridden with environment variables
         versionCode Integer.parseInt(System.getenv("DM_VERSION_CODE") ?: "2")
+        versionName(System.getenv("DM_VERSION_NAME") ?: "0.3.0")
         testInstrumentationRunner "androidx.test.runner.AndroidJUnitRunner"
         aaptOptions {
              // Files and dirs to omit from the packaged assets dir, modified to accommodate modern web apps.

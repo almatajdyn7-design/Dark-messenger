@@ -295,14 +295,19 @@
     if (!sup) {
       ui.main.appendChild(h('div', { class: 'group' }, h('div', { class: 'stack', style: 'padding:12px 0' }, name, uname, status, bio, err,
         h('button', { class: 'btn block', type: 'button', onclick: async () => {
-          try { const r = await DM.patch('/me', { display_name: name.value, username: uname.value, bio: bio.value, status_text: status.value }); DM.me = Object.assign(r.user, { support: null }); err.textContent = ''; DM.toast('Сохранено'); DM.route(); } catch (e) { err.textContent = DM.errText(e); }
+          const body = { display_name: name.value, username: uname.value, bio: bio.value, status_text: status.value };
+          const save = async () => { const r = await DM.patch('/me', body); DM.me = Object.assign(r.user, { support: null }); err.textContent = ''; DM.toast('Сохранено'); DM.route(); };
+          try { await save(); } catch (e) {
+            if (e.code === 'price_required' && e.data && e.data.price) DM.confirmSheet('Короткий логин @' + uname.value + ' стоит ' + e.data.price + ' DARK монет. Купить?', async () => { body.confirm_price = e.data.price; await save(); });
+            else err.textContent = DM.errText(e);
+          }
         } }, 'Сохранить профиль'))));
 
-      // appearance
-      const acc = h('div', { class: 'chips', style: 'padding:12px 0' }, [['green', 'Зелёный'], ['cyan', 'Циан'], ['violet', 'Фиолетовый'], ['amber', 'Янтарный']].map(([k, l]) => h('button', { class: 'chip', type: 'button', 'aria-pressed': String((me.accent || 'green') === k), onclick: async () => {
-        try { const r = await DM.patch('/me', { accent: k }); DM.me = Object.assign(r.user, { support: null }); document.documentElement.dataset.accent = k; DM.route(); } catch (e) { DM.toast(DM.errText(e)); }
-      } }, l + (k !== 'green' && !['VIP', 'OWNER', 'OWNER2', 'ADMIN', 'MODERATOR', 'DARK_CLIENT'].includes(me.rank) ? ' 💎' : ''))));
-      ui.main.appendChild(h('div', { class: 'sec' }, 'Оформление')); ui.main.appendChild(h('div', { class: 'group' }, acc, h('p', { class: 'note', style: 'margin-top:0' }, 'Дополнительные цвета доступны с рангом VIP.')));
+      // appearance: light / dark, themes, level, missions, bots, QR
+      ui.main.appendChild(h('div', { class: 'sec' }, 'Оформление'));
+      ui.main.appendChild(h('div', { class: 'group', style: 'padding:12px 0' }, DM.modeSwitch(), h('button', { class: 'btn block', type: 'button', style: 'margin-top:8px', onclick: DM.themesSheet }, '🎨 Цветовые темы и магазин')));
+      ui.main.appendChild(h('div', { class: 'sec' }, 'DARK'));
+      DM.profileExtras(ui.main);
 
       // privacy
       const sw = (label, sub, on, fn) => { const b = h('button', { class: 'switch', type: 'button', role: 'switch', 'aria-checked': String(!!on), 'aria-label': label }); b.addEventListener('click', async () => { const v = b.getAttribute('aria-checked') !== 'true'; try { await fn(v); b.setAttribute('aria-checked', String(v)); } catch (e) { DM.toast(DM.errText(e)); } }); return h('div', { class: 'set' }, h('span', null, label, sub ? h('small', null, sub) : null), b); };

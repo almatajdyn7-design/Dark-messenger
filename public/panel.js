@@ -189,13 +189,19 @@
   VIEWS.reports = async (b) => {
     const r = await DM.get('/panel/reports');
     if (!r.reports.length) b.appendChild(h('p', { class: 'note' }, 'Жалоб нет.'));
-    r.reports.forEach((x) => b.appendChild(h('div', { class: 'rep' },
-      h('div', null, h('b', null, '#' + x.id + ' · ' + x.status), ' · от @' + x.reporter + (x.target ? ' на @' + x.target.username : '')), h('div', null, x.reason),
-      x.message_text ? h('div', { class: 'logline' }, x.message_text) : null,
-      h('div', { style: 'display:flex;gap:8px;flex-wrap:wrap' },
-        h('button', { class: 'btn small', type: 'button', onclick: async () => { await DM.post('/panel/reports/' + x.id, { status: 'resolved' }); DM.route(); } }, 'Решено'),
-        h('button', { class: 'btn small', type: 'button', onclick: async () => { await DM.post('/panel/reports/' + x.id, { status: 'dismissed' }); DM.route(); } }, 'Отклонить'),
-        x.message_id && DM.has('messages.delete') && x.message_text ? h('button', { class: 'btn small danger', type: 'button', onclick: async () => { try { await DM.del('/panel/messages/' + x.message_id); DM.toast('Сообщение удалено'); DM.route(); } catch (e) { DM.toast(DM.errText(e)); } } }, 'Удалить сообщение') : null))));
+    r.reports.forEach((x) => {
+      const note = h('input', { type: 'text', maxlength: 300, placeholder: 'Ответ автору жалобы (необязательно)', 'aria-label': 'Ответ' });
+      const close = (st) => async () => { try { await DM.post('/panel/reports/' + x.id, { status: st, note: note.value }); DM.route(); } catch (e) { DM.toast(DM.errText(e)); } };
+      b.appendChild(h('div', { class: 'rep' },
+        h('div', null, h('b', null, '#' + x.id + ' · ' + (x.label || '') + ' · ' + x.status), ' · от @' + x.reporter + (x.target ? ' на @' + x.target.username : '') + (x.chat ? ' · чат «' + x.chat.title + '»' : '')),
+        x.details ? h('div', null, 'Подробности: ' + x.details) : (x.reason ? h('div', null, x.reason) : null),
+        x.message_text || x.snapshot ? h('div', { class: 'logline' }, x.message_text || x.snapshot) : null,
+        x.status !== 'open' ? h('small', null, 'Закрыл @' + (x.resolved_by || '?') + (x.resolution ? ': ' + x.resolution : '')) : note,
+        x.status === 'open' ? h('div', { style: 'display:flex;gap:8px;flex-wrap:wrap' },
+          h('button', { class: 'btn small', type: 'button', onclick: close('resolved') }, 'Решено'),
+          h('button', { class: 'btn small', type: 'button', onclick: close('dismissed') }, 'Отклонить'),
+          x.message_id && DM.has('messages.delete') && x.message_text ? h('button', { class: 'btn small danger', type: 'button', onclick: async () => { try { await DM.del('/panel/messages/' + x.message_id); DM.toast('Сообщение удалено'); DM.route(); } catch (e) { DM.toast(DM.errText(e)); } } }, 'Удалить сообщение') : null) : null));
+    });
   };
 
   /* ---- Bugs ---- */

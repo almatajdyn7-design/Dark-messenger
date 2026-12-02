@@ -18,7 +18,7 @@ cd dark-messenger
 git init
 git add .
 git status          # проверь: нет .env, нет *.jks, нет node_modules
-git commit -m "DARK MESSENGER 0.2.0"
+git commit -m "DARK MESSENGER"
 git branch -M main
 git remote add origin https://github.com/ТВОЙ_ЛОГИН/dark-messenger.git
 git push -u origin main
@@ -69,7 +69,7 @@ HTTP-запросы сервер сам перенаправляет на HTTPS 
 3. Дождись зелёной отметки: сертификат выпустится автоматически.
 4. Если приложение собрано с другим адресом, обнови переменную `DM_SERVER_URL` и пересобери APK (см. `docs/ANDROID.md`). Либо смени адрес прямо в приложении: Профиль → О приложении → Сервер.
 
-## 6. Ограничения бесплатного плана (данные с официальных страниц на 29.11.2026)
+## 6. Ограничения бесплатного плана (по данным сторонних обзоров на 29.11.2026: сверь с https://render.com/docs/free, условия меняются)
 
 | | Render Free |
 |---|---|

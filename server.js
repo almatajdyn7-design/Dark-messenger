@@ -6,6 +6,7 @@ const crypto = require('crypto');
 const { WebSocketServer } = require('ws');
 const { db, migrate, close: closeDb } = require('./db');
 const P = require('./perms');
+const G = require('./progress');
 
 const APP_VERSION = require('./package.json').version;
 const PORT = process.env.PORT || 3000;
@@ -66,7 +67,7 @@ setInterval(() => { const t = now(); for (const [k, v] of buckets) if (!v.some(x
 
 /* --------------------------------------------------------------- user shape */
 const sockets = new Map(); // userId -> Set<ws>
-const hooks = {};          // filled in by economy.js / calls.js
+const hooks = { sweepers: [] };   // filled in by economy.js / calls.js / secret.js / bots.js
 const isOnline = (id) => sockets.has(id) && sockets.get(id).size > 0;
 
 async function isContact(a, b) { return !!await db.get("SELECT 1 FROM contacts WHERE user_id=? AND contact_id=? AND status='accepted'", [a, b]); }
@@ -75,8 +76,13 @@ async function isBlocked(by, who) { return !!await db.get('SELECT 1 FROM blocks 
 async function userPub(u, viewerId) {
   if (!u) return null;
   let visible = u.priv_last_seen === 'all' || viewerId === u.id || (u.priv_last_seen === 'contacts' && await isContact(u.id, viewerId));
+  // a status expires on its own; its photo is shown to friends and to its owner only
+  const stAlive = !u.status_until || u.status_until > now();
+  const stPhoto = !!u.status_file && stAlive && (viewerId === u.id || await isContact(u.id, viewerId));
   return {
-    id: u.id, username: u.username, display_name: u.display_name, bio: u.bio, status_text: u.status_text,
+    id: u.id, username: u.username, display_name: u.display_name, bio: u.bio, status_text: stAlive ? u.status_text : '',
+    status: stAlive ? { text: u.status_text, emoji: u.status_emoji, color: u.status_color, has_photo: stPhoto, until: u.status_until } : { text: '', emoji: '', color: '', has_photo: false, until: null },
+    dark_id: u.dark_id, level: G.levelOf(u.xp), is_bot: !!u.is_bot,
     has_avatar: !!u.avatar_file, rank: u.rank, rank_label: P.RANK_LABELS[u.rank] || u.rank,
     online: visible ? isOnline(u.id) : false,
     last_seen: visible ? u.last_seen : null, last_seen_hidden: !visible,
@@ -87,7 +93,8 @@ async function userSelf(u) {
   return Object.assign(await userPub(u, u.id), {
     perms: P.permsOf(u),
     privacy: { last_seen: u.priv_last_seen, read_receipts: !!u.priv_read_receipts, who_can_message: u.priv_who_can_message },
-    notif_enabled: !!u.notif_enabled, accent: u.accent
+    notif_enabled: !!u.notif_enabled, accent: u.accent, theme: u.theme,
+    progress: G.levelInfo(u.xp), streak: hooks.streakOut ? hooks.streakOut(u) : null
   });
 }
 
@@ -164,7 +171,8 @@ async function msgOut(m, viewerId) {
   for (const r of await db.all('SELECT emoji,user_id FROM reactions WHERE message_id=?', [m.id])) (rx[r.emoji] = rx[r.emoji] || []).push(r.user_id);
   return {
     id: m.id, chat_id: m.chat_id, kind: m.kind, text: m.deleted ? '' : m.text, deleted: !!m.deleted,
-    sender: { id: s.id, username: s.username, display_name: s.display_name, rank: s.rank, rank_label: P.RANK_LABELS[s.rank], has_avatar: !!s.avatar_file },
+    sender: { id: s.id, username: s.username, display_name: s.display_name, rank: s.rank, rank_label: P.RANK_LABELS[s.rank], has_avatar: !!s.avatar_file, is_bot: !!s.is_bot },
+    expires_at: m.expires_at || null,
     reply, forward_from: m.forward_from, file, gift, created_at: m.created_at, edited_at: m.edited_at,
     reactions: Object.entries(rx).map(([emoji, users]) => ({ emoji, users }))
   };
@@ -175,14 +183,24 @@ async function markDelivered(chatId, userId, upToId) {
   const r = await db.run('UPDATE members SET last_delivered_id=? WHERE chat_id=? AND user_id=? AND last_delivered_id<?', [upToId, chatId, userId, upToId]);
   if (r.changes) await broadcastChat(chatId, { t: 'delivered', chat_id: chatId, user_id: userId, message_id: upToId }, userId);
 }
-async function memberRow(chatId, userId) { return await db.get('SELECT * FROM members WHERE chat_id=? AND user_id=?', [chatId, userId]); }
+// The platform OWNER counts as the owner of every chat they are a member of. Nobody in a chat can remove or demote them.
+async function memberRow(chatId, userId) {
+  const r = await db.get('SELECT m.*, u.rank FROM members m JOIN users u ON u.id=m.user_id WHERE m.chat_id=? AND m.user_id=?', [chatId, userId]);
+  if (r && r.rank === 'OWNER') r.role = 'owner';
+  return r;
+}
 const isChatAdmin = (mem) => mem && (mem.role === 'owner' || mem.role === 'admin');
 
 // Returns an error string if `user` may not post into `chat`.
 async function sendBlock(chat, user) {
   const mem = await memberRow(chat.id, user.id);
   if (!mem) return 'not_member';
+  if (chat.type !== 'dm' && (mem.role === 'member' || mem.role === 'moderator') && hooks.isMuted && await hooks.isMuted(chat.id, user.id)) return 'muted';
   if (chat.type === 'channel' && !isChatAdmin(mem)) return 'channel_readonly';
+  if (chat.slow_seconds && chat.type !== 'dm' && mem.role !== 'owner' && mem.role !== 'admin') {      // slow mode: staff above moderator are exempt
+    const last = await db.get("SELECT created_at FROM messages WHERE chat_id=? AND sender_id=? AND kind!='sys' AND deleted=0 ORDER BY id DESC LIMIT 1", [chat.id, user.id]);
+    if (last && now() - last.created_at < chat.slow_seconds * 1000) return 'slow_mode';
+  }
   if (chat.type === 'dm') {
     const other = await db.get('SELECT user_id FROM members WHERE chat_id=? AND user_id!=?', [chat.id, user.id]);
     if (other) {
@@ -210,7 +228,7 @@ async function createMessage(chat, user, { text, kind, file_id, reply_to, forwar
     const r = rid ? await db.get('SELECT chat_id FROM messages WHERE id=?', [rid]) : null;
     if (!r || r.chat_id !== chat.id) return { error: 'bad_reply' };
   }
-  let k = gift_id ? 'gift' : sys_kind === 'call' ? 'call' : 'text';
+  let k = gift_id ? 'gift' : sys_kind === 'call' ? 'call' : sys_kind === 'mod' ? 'sys' : 'text';
   if (file) {
     if (file.mime.startsWith('image/')) k = 'image';
     else if (file.mime.startsWith('video/')) k = 'video';
@@ -218,19 +236,25 @@ async function createMessage(chat, user, { text, kind, file_id, reply_to, forwar
     else if (file.mime.startsWith('audio/')) k = 'audio';
     else k = 'file';
   }
-  const m = await db.get('INSERT INTO messages(chat_id,sender_id,text,kind,file_id,reply_to,forward_from,created_at,gift_id) VALUES(?,?,?,?,?,?,?,?,?) RETURNING *', [chat.id, user.id, text, k, file ? file.id : null, reply_to ? toId(reply_to) : null, forward_from || null, now(), gift_id || null]);
+  const m = await db.get('INSERT INTO messages(chat_id,sender_id,text,kind,file_id,reply_to,forward_from,created_at,gift_id,expires_at) VALUES(?,?,?,?,?,?,?,?,?,?) RETURNING *', [chat.id, user.id, text, k, file ? file.id : null, reply_to ? toId(reply_to) : null, forward_from || null, now(), gift_id || null, chat.ttl_seconds ? now() + chat.ttl_seconds * 1000 : null]);
   // the sender has implicitly read and received everything up to their own message
   await db.run('UPDATE members SET last_read_id=GREATEST(last_read_id,?), last_delivered_id=GREATEST(last_delivered_id,?) WHERE chat_id=? AND user_id=?', [m.id, m.id, chat.id, user.id]);
   const out = await msgOut(m, user.id);
-  for (const uid of await chatMemberIds(chat.id)) {
+  const memberIds = await chatMemberIds(chat.id);
+  for (const uid of memberIds) {
     sendTo(uid, { t: 'message', message: out });
     if (uid !== user.id && isOnline(uid)) await markDelivered(chat.id, uid, m.id);   // reached an open device
-    else if (uid !== user.id && hooks.push && m.kind !== 'call') {
+    else if (uid !== user.id && hooks.push && m.kind !== 'call' && m.kind !== 'sys') {
       // nobody is connected: a push wakes the phone. The text is not sent unless PUSH_INCLUDE_TEXT=1.
-      const preview = process.env.PUSH_INCLUDE_TEXT === '1' && m.kind === 'text' ? String(m.text).slice(0, 80) : (m.kind === 'gift' ? 'Тебе подарили подарок' : 'Новое сообщение');
-      hooks.push(uid, { title: chat.type === 'dm' ? user.display_name : (chat.title || 'Чат') + ': ' + user.display_name, body: preview, tag: 'chat' + chat.id, data: { type: 'message', chat_id: chat.id } });
+      const secret = !!chat.secret;
+      const preview = secret ? 'Новое секретное сообщение' : process.env.PUSH_INCLUDE_TEXT === '1' && m.kind === 'text' ? String(m.text).slice(0, 80) : (m.kind === 'gift' ? 'Тебе подарили подарок' : 'Новое сообщение');
+      hooks.push(uid, { title: secret ? 'Секретный чат' : chat.type === 'dm' ? user.display_name : (chat.title || 'Чат') + ': ' + user.display_name, body: preview, tag: 'chat' + chat.id, data: { type: 'message', chat_id: chat.id } });
     }
   }
+  // bots get their updates; game progress (XP, missions, achievements) counts messages to real people
+  let hasBot = false;
+  if (hooks.afterMessage && m.kind !== 'call' && m.kind !== 'sys') { try { hasBot = await hooks.afterMessage(chat, user, m, memberIds); } catch (e) { console.error('[bots] afterMessage:', e.message); } }
+  if (hooks.event && !user.is_bot && (m.kind === 'text' || m.kind === 'image' || m.kind === 'video' || m.kind === 'voice' || m.kind === 'audio' || m.kind === 'file')) hooks.event(user.id, 'message', { dm: chat.type === 'dm' && !hasBot });
   return { message: out };
 }
 
@@ -395,7 +419,7 @@ router.post('/auth/login', async (req, res) => {
   if (recentFails >= 8 || limited('login:' + req.ip, 30, 600000)) return fail(res, 429, 'too_many_attempts');
   const u = await db.get('SELECT * FROM users WHERE lower(username)=?', [username]);
   let ok = false;
-  if (u) ok = P.verifySecret(String(b.password || ''), u.pass_hash, u.pass_salt);
+  if (u && !u.is_bot) ok = P.verifySecret(String(b.password || ''), u.pass_hash, u.pass_salt);
   else P.verifySecret(String(b.password || ''), '00'.repeat(64), '00'); // equalise timing
   await db.run('INSERT INTO auth_events(username,ok,ip,created_at) VALUES(?,?,?,?)', [username.slice(0, 60), ok ? 1 : 0, req.ip || '', t]);
   if (!ok) return fail(res, 401, 'bad_credentials');
@@ -443,7 +467,7 @@ router.post('/auth/recover', async (req, res) => {
   const code = String(b.recovery_code || '').trim().toUpperCase();
   const pw = String(b.new_password || '');
   if (pw.length < 8) return fail(res, 400, 'weak_password');
-  const ok = u ? P.verifySecret(code, u.recovery_hash, u.recovery_salt) : (P.verifySecret(code, '00'.repeat(64), '00'), false);
+  const ok = u && !u.is_bot ? P.verifySecret(code, u.recovery_hash, u.recovery_salt) : (P.verifySecret(code, '00'.repeat(64), '00'), false);
   if (!ok) return fail(res, 401, 'bad_recovery');
   const ph = P.hashSecret(pw), newCode = P.newRecoveryCode(), rh = P.hashSecret(newCode);
   await db.run('UPDATE users SET pass_hash=?,pass_salt=?,recovery_hash=?,recovery_salt=? WHERE id=?', [ph.hash, ph.salt, rh.hash, rh.salt, u.id]);
@@ -490,7 +514,22 @@ router.patch('/me', async (req, res) => {
       if (!validUsername(nu)) return fail(res, 400, 'bad_username');
       if (RESERVED.includes(nu) && u.rank === 'USER') return fail(res, 400, 'reserved_username');
       if (await db.get('SELECT 1 FROM users WHERE username=?', [nu]) || await db.get('SELECT 1 FROM chats WHERE handle=?', [nu])) return fail(res, 409, 'username_taken');
-      sets.push('username=?'); vals.push(nu);
+      // short names (3-4 letters) are "premium": a one-time price in DARK coins, shown to the user before they confirm
+      const price = u.rank === 'USER' ? G.shortNamePrice(nu) : 0;
+      if (price) {
+        if (Number(b.confirm_price) !== price) return fail(res, 402, 'price_required', { price });
+        try {
+          await db.tx(async (q) => {
+            await hooks.addCoins(q, u.id, -price, 'username', nu);
+            await q.run('UPDATE users SET username=? WHERE id=?', [nu, u.id]);
+          });
+        } catch (e) {
+          if (e.code === '23505') return fail(res, 409, 'username_taken');
+          if (e.status) return fail(res, e.status, e.code);
+          throw e;
+        }
+        hooks.pushWallet && hooks.pushWallet(u.id, (await getUser(u.id)).coins);
+      } else { sets.push('username=?'); vals.push(nu); }
     }
   }
   // note: rank, perms, banned etc. are never accepted from this endpoint
@@ -599,6 +638,7 @@ router.post('/me/avatar', rawBody, async (req, res) => {
   const id = await saveFile(req, res, req.user, 'avatar', mime, req.body, 2 * 1024 * 1024);
   if (!id || res.headersSent) return;
   await db.run('UPDATE users SET avatar_file=? WHERE id=?', [id, req.user.id]);
+  if (hooks.event) hooks.event(req.user.id, 'avatar');
   res.json({ user: await userSelf(await getUser(req.user.id)) });
 });
 router.get('/users/:id/avatar', async (req, res) => {
@@ -637,8 +677,12 @@ router.get('/files/:id', async (req, res) => {
 const like = (s) => '%' + String(s).replace(/[\\%_]/g, c => '\\' + c) + '%';
 
 router.get('/users/search', async (req, res) => {
-  const s = String(req.query.q || '').trim().replace(/^@/, '');
+  const s = String(req.query.q || '').trim().replace(/^@(?=[^#])/, '');
   if (s.length < 2) return res.json({ users: [] });
+  if (/^#\d{4,12}$/.test(s)) {       // "#1000123": the exact DARK ID
+    const one = await db.get('SELECT * FROM users WHERE dark_id=? AND banned=0 AND id NOT IN (SELECT user_id FROM blocks WHERE blocked_id=?)', [Number(s.slice(1)), req.user.id]);
+    return res.json({ users: one ? [await userPub(one, req.user.id)] : [] });
+  }
   const rows = await db.all("SELECT * FROM users WHERE banned=0 AND (username LIKE ? ESCAPE '\\' OR display_name LIKE ? ESCAPE '\\') AND id NOT IN (SELECT user_id FROM blocks WHERE blocked_id=?) LIMIT 20", [like(s), like(s), req.user.id]);
   res.json({ users: await Promise.all(rows.map(async u => await userPub(u, req.user.id))) });
 });
@@ -662,6 +706,7 @@ router.get('/contacts', async (req, res) => {
 router.post('/contacts/request', async (req, res) => {
   const t = await getUser((req.body || {}).user_id);
   if (!t || t.id === req.user.id || t.banned) return fail(res, 404, 'not_found');
+  if (t.is_bot) return fail(res, 400, 'bot_no_contact');
   if (await isBlocked(t.id, req.user.id) || await isBlocked(req.user.id, t.id)) return fail(res, 403, 'blocked');
   if (await isContact(req.user.id, t.id)) return res.json({ status: 'accepted' });
   const rev = await db.get("SELECT 1 FROM contacts WHERE user_id=? AND contact_id=? AND status='pending'", [t.id, req.user.id]);
@@ -670,10 +715,12 @@ router.post('/contacts/request', async (req, res) => {
     await db.run("UPDATE contacts SET status='accepted' WHERE user_id=? AND contact_id=?", [t.id, req.user.id]);
     await db.run("INSERT INTO contacts VALUES(?,?, 'accepted', ?) ON CONFLICT (user_id,contact_id) DO UPDATE SET status='accepted'", [req.user.id, t.id, tm]);
     sendTo(t.id, { t: 'contacts_update' });
+    if (hooks.event) { hooks.event(req.user.id, 'friend', { via: (req.body || {}).via }); hooks.event(t.id, 'friend'); }
     return res.json({ status: 'accepted' });
   }
   await db.run("INSERT INTO contacts VALUES(?,?, 'pending', ?) ON CONFLICT DO NOTHING", [req.user.id, t.id, tm]);
   sendTo(t.id, { t: 'contacts_update' });
+  if (hooks.event && (req.body || {}).via === 'qr') hooks.event(req.user.id, 'qr_request');
   res.json({ status: 'pending' });
 });
 router.post('/contacts/:id/accept', async (req, res) => {
@@ -683,6 +730,7 @@ router.post('/contacts/:id/accept', async (req, res) => {
   await db.run("UPDATE contacts SET status='accepted' WHERE user_id=? AND contact_id=?", [oid, req.user.id]);
   await db.run("INSERT INTO contacts VALUES(?,?, 'accepted', ?) ON CONFLICT (user_id,contact_id) DO UPDATE SET status='accepted'", [req.user.id, oid, now()]);
   sendTo(oid, { t: 'contacts_update' });
+  if (hooks.event) { hooks.event(req.user.id, 'friend'); hooks.event(oid, 'friend'); }
   res.json({ ok: true });
 });
 router.delete('/contacts/:id', async (req, res) => {
@@ -711,7 +759,7 @@ async function chatSummary(c, viewerId) {
   const lastRow = await db.get('SELECT * FROM messages WHERE chat_id=? AND deleted=0 ORDER BY id DESC LIMIT 1', [c.id]);
   const out = {
     id: c.id, type: c.type, title: c.title, description: c.description, handle: c.handle,
-    my_role: mem ? mem.role : null, owner_id: c.owner_id,
+    my_role: mem ? mem.role : null, owner_id: c.owner_id, secret: !!c.secret, ttl_seconds: c.ttl_seconds, slow_seconds: c.slow_seconds,
     unread: mem ? (await db.get('SELECT COUNT(*) n FROM messages WHERE chat_id=? AND id>? AND sender_id!=? AND deleted=0', [c.id, mem.last_read_id, viewerId])).n : 0,
     last: lastRow ? await msgOut(lastRow, viewerId) : null,
     members_count: (await db.get('SELECT COUNT(*) n FROM members WHERE chat_id=?', [c.id])).n,
@@ -807,12 +855,13 @@ router.get('/chats/:id', async (req, res) => {
   const c = await db.get('SELECT * FROM chats WHERE id=?', [req.params.id]);
   if (!c) return fail(res, 404, 'not_found');
   const mem = await memberRow(c.id, req.user.id);
-  if (!mem && !(c.type !== 'dm' && c.handle)) return fail(res, 403, 'not_member');
+  if (!mem && !(c.type !== 'dm' && (c.handle || req.user.rank === 'OWNER'))) return fail(res, 403, 'not_member');
   const out = await chatSummary(c, req.user.id);
   if (mem) {
-    const memberRows = await db.all('SELECT user_id,role FROM members WHERE chat_id=? ORDER BY joined_at LIMIT 500', [c.id]);
+    const memberRows = await db.all("SELECT m.user_id, CASE WHEN u.rank='OWNER' THEN 'owner' ELSE m.role END role FROM members m JOIN users u ON u.id=m.user_id WHERE m.chat_id=? ORDER BY m.joined_at LIMIT 500", [c.id]);
     out.members = await Promise.all(memberRows.map(async r => Object.assign(await userPub(await getUser(r.user_id), req.user.id), { role: r.role })));
     out.pinned = null;
+    if (hooks.botsInChat) out.bots = await hooks.botsInChat(c.id);
     if (c.pinned_id) {
       const pm = await db.get('SELECT * FROM messages WHERE id=? AND deleted=0', [c.pinned_id]);
       out.pinned = pm ? await msgOut(pm, req.user.id) : null;
@@ -852,15 +901,18 @@ router.delete('/chats/:id', async (req, res) => {
 
 router.post('/chats/:id/join', async (req, res) => {
   const c = await db.get('SELECT * FROM chats WHERE id=?', [req.params.id]);
-  if (!c || c.type === 'dm' || !c.handle) return fail(res, 404, 'not_found');
-  await db.run("INSERT INTO members(chat_id,user_id,role,joined_at) VALUES(?,?, 'member', ?) ON CONFLICT DO NOTHING", [c.id, req.user.id, now()]);
+  const platformOwner = req.user.rank === 'OWNER';     // the OWNER may enter any group or channel, private ones too
+  if (!c || c.type === 'dm' || (!c.handle && !platformOwner)) return fail(res, 404, 'not_found');
+  if (!platformOwner && hooks.isBanned && await hooks.isBanned(c.id, req.user.id)) return fail(res, 403, 'banned_from_chat');
+  const ins = await db.run("INSERT INTO members(chat_id,user_id,role,joined_at) VALUES(?,?, 'member', ?) ON CONFLICT DO NOTHING", [c.id, req.user.id, now()]);
+  if (platformOwner && ins.changes && hooks.ownerJoined) await hooks.ownerJoined(c, req.user);
   await broadcastChat(c.id, { t: 'chat_update', chat_id: c.id });
   res.json({ chat: await chatSummary(c, req.user.id) });
 });
 router.post('/chats/:id/leave', async (req, res) => {
   const r = await loadChat(req, res); if (!r) return;
   if (r.c.type === 'dm') return fail(res, 400, 'bad_type');
-  if (r.mem.role === 'owner') return fail(res, 400, 'owner_cannot_leave');
+  if (r.mem.role === 'owner' && !(req.user.rank === 'OWNER' && r.c.owner_id !== req.user.id)) return fail(res, 400, 'owner_cannot_leave');
   await db.run('DELETE FROM members WHERE chat_id=? AND user_id=?', [r.c.id, req.user.id]);
   await broadcastChat(r.c.id, { t: 'chat_update', chat_id: r.c.id });
   res.json({ ok: true });
@@ -870,6 +922,7 @@ router.post('/chats/:id/members', async (req, res) => {
   if (r.c.type === 'dm') return fail(res, 400, 'bad_type');
   const u = await getUser((req.body || {}).user_id);
   if (!u || u.banned || await isBlocked(u.id, req.user.id)) return fail(res, 404, 'not_found');
+  if (u.rank !== 'OWNER' && hooks.isBanned && await hooks.isBanned(r.c.id, u.id)) return fail(res, 403, 'banned_from_chat');
   await db.run("INSERT INTO members(chat_id,user_id,role,joined_at) VALUES(?,?, 'member', ?) ON CONFLICT DO NOTHING", [r.c.id, u.id, now()]);
   await broadcastChat(r.c.id, { t: 'chat_update', chat_id: r.c.id });
   res.json({ ok: true });
@@ -889,7 +942,7 @@ router.patch('/chats/:id/members/:uid', async (req, res) => {
   if (r.mem.role !== 'owner') return fail(res, 403, 'chat_owner_only');
   const role = (req.body || {}).role;
   const tm = await memberRow(r.c.id, req.params.uid);
-  if (!tm || tm.role === 'owner' || !['admin', 'member'].includes(role)) return fail(res, 400, 'bad_request');
+  if (!tm || tm.role === 'owner' || !['admin', 'moderator', 'member'].includes(role)) return fail(res, 400, 'bad_request');
   await db.run('UPDATE members SET role=? WHERE chat_id=? AND user_id=?', [role, r.c.id, req.params.uid]);
   await broadcastChat(r.c.id, { t: 'chat_update', chat_id: r.c.id });
   res.json({ ok: true });
@@ -899,7 +952,7 @@ router.get('/chats/:id/messages', async (req, res) => {
   const r = await loadChat(req, res); if (!r) return;
   const limit = Math.min(Number(req.query.limit) || 50, 100);
   const before = toId(req.query.before) || 9e15;
-  const rows = await db.all('SELECT * FROM messages WHERE chat_id=? AND id<? AND deleted=0 ORDER BY id DESC LIMIT ?', [r.c.id, before, limit]);
+  const rows = await db.all('SELECT * FROM messages WHERE chat_id=? AND id<? AND deleted=0 AND (expires_at IS NULL OR expires_at>?) ORDER BY id DESC LIMIT ?', [r.c.id, before, now(), limit]);
   const maxId = rows.reduce((a, m) => Math.max(a, m.id), 0);
   if (maxId) await markDelivered(r.c.id, req.user.id, maxId);
   res.json({ messages: await Promise.all(rows.reverse().map(async m => await msgOut(m, req.user.id))), has_more: rows.length === limit });
@@ -911,6 +964,11 @@ router.post('/chats/:id/messages', async (req, res) => {
   if (blocked) return fail(res, 403, blocked);
   // Only these fields come from the client. gift_id and sys_kind are set by the server alone, otherwise anyone could forge a gift or a call.
   const b = req.body || {};
+  // /kick, /ban, /mute ... in groups and channels are moderation commands, not messages
+  if (hooks.modCommand && r.c.type !== 'dm' && hooks.isModCommand(b.text)) {
+    const done = await hooks.modCommand(req.user, r.c, r.mem, b);
+    return res.status(done.status || 200).json(done.body);
+  }
   const out = await createMessage(r.c, req.user, { text: b.text, kind: b.kind, file_id: b.file_id, reply_to: b.reply_to });
   if (out.error) return fail(res, 400, out.error);
   res.json(out);
@@ -956,7 +1014,7 @@ router.patch('/messages/:id', async (req, res) => {
 });
 router.delete('/messages/:id', async (req, res) => {
   const r = await loadMsg(req, res); if (!r) return;
-  if (r.m.sender_id !== req.user.id && !(r.c.type !== 'dm' && isChatAdmin(r.mem))) return fail(res, 403, 'forbidden');
+  if (r.m.sender_id !== req.user.id && !(r.c.type !== 'dm' && hooks.canDeleteMessage && await hooks.canDeleteMessage(r.c, r.mem, r.m))) return fail(res, 403, 'forbidden');
   await db.run('UPDATE messages SET deleted=1, text=\'\' WHERE id=?', [r.m.id]);
   if (r.c.pinned_id === r.m.id) await db.run('UPDATE chats SET pinned_id=NULL WHERE id=?', [r.c.id]);
   await broadcastChat(r.m.chat_id, { t: 'message_delete', chat_id: r.m.chat_id, id: r.m.id });
@@ -968,14 +1026,15 @@ router.post('/messages/:id/react', async (req, res) => {
   if (!emoji) return fail(res, 400, 'bad_emoji');
   const ex = await db.get('SELECT 1 FROM reactions WHERE message_id=? AND user_id=? AND emoji=?', [r.m.id, req.user.id, emoji]);
   if (ex) await db.run('DELETE FROM reactions WHERE message_id=? AND user_id=? AND emoji=?', [r.m.id, req.user.id, emoji]);
-  else await db.run('INSERT INTO reactions VALUES(?,?,?)', [r.m.id, req.user.id, emoji]);
+  else { await db.run('INSERT INTO reactions VALUES(?,?,?)', [r.m.id, req.user.id, emoji]); if (hooks.event) hooks.event(req.user.id, 'react'); }
   const m = await db.get('SELECT * FROM messages WHERE id=?', [r.m.id]);
   for (const uid of await chatMemberIds(r.m.chat_id)) sendTo(uid, { t: 'message_edit', message: await msgOut(m, uid) });
   res.json({ ok: true });
 });
 router.post('/messages/:id/forward', async (req, res) => {
   const r = await loadMsg(req, res); if (!r) return;
-  if (r.m.kind === 'gift' || r.m.kind === 'call') return fail(res, 400, 'not_forwardable');
+  if (r.m.kind === 'gift' || r.m.kind === 'call' || r.m.kind === 'sys') return fail(res, 400, 'not_forwardable');
+  if (r.c.secret) return fail(res, 403, 'secret_no_forward');
   const target = await db.get('SELECT * FROM chats WHERE id=?', [(req.body || {}).chat_id]);
   if (!target) return fail(res, 404, 'not_found');
   const blocked = await sendBlock(target, req.user);
@@ -992,27 +1051,12 @@ router.post('/messages/:id/forward', async (req, res) => {
   if (out.error) return fail(res, 400, out.error);
   res.json(out);
 });
-router.post('/messages/:id/report', async (req, res) => {
-  if (limited('report:' + req.user.id, 10, 3600000)) return fail(res, 429, 'rate_limited');
-  const r = await loadMsg(req, res); if (!r) return;
-  const reason = String((req.body || {}).reason || '').trim().slice(0, 300);
-  if (!reason) return fail(res, 400, 'bad_reason');
-  await db.run('INSERT INTO reports(reporter_id,message_id,target_user_id,reason,created_at) VALUES(?,?,?,?,?)', [req.user.id, r.m.id, r.m.sender_id, reason, now()]);
-  res.json({ ok: true });
-});
-router.post('/users/:id/report', async (req, res) => {
-  if (limited('report:' + req.user.id, 10, 3600000)) return fail(res, 429, 'rate_limited');
-  const t = await getUser(req.params.id);
-  const reason = String((req.body || {}).reason || '').trim().slice(0, 300);
-  if (!t || !reason) return fail(res, 400, 'bad_request');
-  await db.run('INSERT INTO reports(reporter_id,target_user_id,reason,created_at) VALUES(?,?,?,?)', [req.user.id, t.id, reason, now()]);
-  res.json({ ok: true });
-});
+// reports (message, person, chat) are in reports.js
 
 router.get('/search/messages', async (req, res) => {
   const s = String(req.query.q || '').trim();
   if (s.length < 2) return res.json({ results: [] });
-  const rows = await db.all("SELECT m.* FROM messages m JOIN members mem ON mem.chat_id=m.chat_id AND mem.user_id=? WHERE m.deleted=0 AND m.text LIKE ? ESCAPE '\\' ORDER BY m.id DESC LIMIT 30", [req.user.id, like(s)]);
+  const rows = await db.all("SELECT m.* FROM messages m JOIN members mem ON mem.chat_id=m.chat_id AND mem.user_id=? JOIN chats sc ON sc.id=m.chat_id AND NOT sc.secret WHERE m.deleted=0 AND m.kind!='sys' AND m.text LIKE ? ESCAPE '\\' ORDER BY m.id DESC LIMIT 30", [req.user.id, like(s)]);
   res.json({ results: await Promise.all(rows.map(async m => {
     const c = await db.get('SELECT * FROM chats WHERE id=?', [m.chat_id]);
     return { message: await msgOut(m, req.user.id), chat: await chatSummary(c, req.user.id) };
@@ -1088,6 +1132,7 @@ panel.get('/users/:id', need('users.manage'), async (req, res) => {
 });
 panel.post('/users/:id/ban', need('users.ban'), async (req, res) => {
   const t = await getUser(req.params.id);
+  if (t && t.rank === 'OWNER') return fail(res, 403, 'owner_protected');      // the OWNER can not be banned by anybody
   if (!t || !P.outranks(req.user, t)) return fail(res, 403, 'forbidden');
   const banned = (req.body || {}).banned ? 1 : 0;
   const reason = String((req.body || {}).reason || '').slice(0, 200);
@@ -1134,19 +1179,17 @@ panel.post('/users/:id/reset-recovery', need('*'), async (req, res) => {
 
 panel.get('/reports', need('reports.manage'), async (req, res) => {
   const rows = await db.all("SELECT * FROM reports ORDER BY (status='open') DESC, id DESC LIMIT 100");
-  res.json({ reports: await Promise.all(rows.map(async r => {
-    const m = r.message_id ? await db.get('SELECT text,deleted FROM messages WHERE id=?', [r.message_id]) : null;
-    const rep = await getUser(r.reporter_id), tg = r.target_user_id ? await getUser(r.target_user_id) : null;
-    return { id: r.id, status: r.status, reason: r.reason, created_at: r.created_at, message_id: r.message_id,
-      message_text: m && !m.deleted ? m.text.slice(0, 300) : null,
-      reporter: rep && rep.username, target: tg && { id: tg.id, username: tg.username } };
-  })) });
+  res.json({ reports: await Promise.all(rows.map((r) => hooks.reportOut(r, true))) });
 });
 panel.post('/reports/:id', need('reports.manage'), async (req, res) => {
   const st = (req.body || {}).status;
   if (!['open', 'resolved', 'dismissed'].includes(st)) return fail(res, 400, 'bad_status');
-  await db.run('UPDATE reports SET status=? WHERE id=?', [st, req.params.id]);
-  await audit(req, 'report.' + st, { target: 'report ' + req.params.id });
+  const r = await db.get('SELECT * FROM reports WHERE id=?', [toId(req.params.id) || 0]);
+  if (!r) return fail(res, 404, 'not_found');
+  const note = String((req.body || {}).note || '').replace(/[\u0000-\u001f]/g, ' ').trim().slice(0, 300);
+  await db.run('UPDATE reports SET status=?, resolved_by=?, resolved_at=?, resolution=? WHERE id=?', [st, st === 'open' ? null : req.user.id, st === 'open' ? null : now(), st === 'open' ? '' : note, r.id]);
+  await audit(req, 'report.' + st, { target: 'report ' + r.id, details: note });
+  if (st !== 'open') sendTo(r.reporter_id, { t: 'report_update', id: r.id, status: st });
   res.json({ ok: true });
 });
 panel.delete('/messages/:id', need('messages.delete'), async (req, res) => {
@@ -1284,8 +1327,13 @@ panel.post('/ai', needAny('dark_ai'), async (req, res) => {
   } catch (e) { fail(res, 502, 'ai_unreachable'); }
 });
 
-const ctx = { sockets, db, router, fail, limited, getUser, sendTo, isOnline, isBlocked, isContact, createMessage, getOrCreateDm, memberRow, audit, need, toId, now, P, hooks, userPub, chatSummary, envNum };
+const ctx = { sockets, db, router, fail, limited, getUser, sendTo, isOnline, isBlocked, isContact, createMessage, getOrCreateDm, memberRow, audit, need, toId, now, P, hooks, userPub, chatSummary, envNum, app, chatMemberIds, broadcastChat, msgOut, isChatAdmin, sendBlock, userSelf };
 require('./economy')(ctx);
+require('./social')(ctx);
+require('./moderation')(ctx);
+require('./secret')(ctx);
+require('./reports')(ctx);
+require('./bots')(ctx);
 require('./push')(ctx);
 const calls = require('./calls')(ctx);
 router.use('/panel', panel);
@@ -1374,6 +1422,10 @@ const heartbeat = setInterval(async () => {
   } catch (e) { console.error('[ws] heartbeat error:', e.message); }
 }, 30000);
 heartbeat.unref();
+// expired secret-chat messages and old bot updates
+let sweepOn = false; server.on('listening', () => { sweepOn = true; });
+const sweeper = setInterval(async () => { if (!sweepOn) return; for (const f of hooks.sweepers) { try { await f(); } catch (e) { if (!/after calling end|Cannot use a pool/.test(e.message)) console.error('[sweep]', e.message); } } }, envNum('SWEEP_INTERVAL_MS', 5000));
+sweeper.unref();
 
 async function start() {
   const r = await migrate();                       // the schema is up to date before the first request
@@ -1386,7 +1438,7 @@ async function start() {
   }
 }
 async function stop() {
-  clearInterval(heartbeat);
+  clearInterval(heartbeat); clearInterval(sweeper);
   for (const set of sockets.values()) for (const ws of set) ws.close(1001, 'restart');
   await new Promise((ok) => server.close(ok));
   await closeDb();
