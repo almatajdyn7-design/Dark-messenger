@@ -158,7 +158,7 @@ async function msgOut(m, viewerId) {
     const r = await db.get('SELECT * FROM messages WHERE id=?', [m.reply_to]);
     if (r) {
       const rs = await getUser(r.sender_id);
-      reply = { id: r.id, text: r.deleted ? '' : r.text.slice(0, 120), deleted: !!r.deleted, name: rs ? rs.display_name : '' };
+      reply = { id: r.id, text: r.deleted ? '' : r.text.slice(0, 120), deleted: !!r.deleted, name: rs ? rs.display_name : '', owner_id: r.sender_id };
     }
   }
   let file = null;
@@ -173,6 +173,7 @@ async function msgOut(m, viewerId) {
     id: m.id, chat_id: m.chat_id, kind: m.kind, text: m.deleted ? '' : m.text, deleted: !!m.deleted,
     sender: { id: s.id, username: s.username, display_name: s.display_name, rank: s.rank, rank_label: P.RANK_LABELS[s.rank], has_avatar: !!s.avatar_file, is_bot: !!s.is_bot },
     expires_at: m.expires_at || null,
+    poll: m.kind === 'poll' && !m.deleted && hooks.pollOut ? await hooks.pollOut(m.id, viewerId) : undefined,
     reply, forward_from: m.forward_from, file, gift, created_at: m.created_at, edited_at: m.edited_at,
     reactions: Object.entries(rx).map(([emoji, users]) => ({ emoji, users }))
   };
@@ -215,7 +216,7 @@ async function sendBlock(chat, user) {
 const SAFE_MIME = /^(image\/(png|jpeg|gif|webp)|video\/(mp4|webm)|audio\/(webm|ogg|mpeg|mp4|wav|x-m4a|aac))$/;
 function normMime(m) { return String(m || '').split(';')[0].trim().toLowerCase(); }
 
-async function createMessage(chat, user, { text, kind, file_id, reply_to, forward_from, gift_id, sys_kind }) {
+async function createMessage(chat, user, { text, kind, file_id, reply_to, forward_from, gift_id, sys_kind, onCreate }) {
   text = String(text || '').slice(0, 4000);
   let file = null;
   if (file_id) {
@@ -228,7 +229,7 @@ async function createMessage(chat, user, { text, kind, file_id, reply_to, forwar
     const r = rid ? await db.get('SELECT chat_id FROM messages WHERE id=?', [rid]) : null;
     if (!r || r.chat_id !== chat.id) return { error: 'bad_reply' };
   }
-  let k = gift_id ? 'gift' : sys_kind === 'call' ? 'call' : sys_kind === 'mod' ? 'sys' : 'text';
+  let k = gift_id ? 'gift' : sys_kind === 'call' ? 'call' : sys_kind === 'mod' ? 'sys' : sys_kind === 'poll' ? 'poll' : 'text';
   if (file) {
     if (file.mime.startsWith('image/')) k = 'image';
     else if (file.mime.startsWith('video/')) k = 'video';
@@ -237,6 +238,7 @@ async function createMessage(chat, user, { text, kind, file_id, reply_to, forwar
     else k = 'file';
   }
   const m = await db.get('INSERT INTO messages(chat_id,sender_id,text,kind,file_id,reply_to,forward_from,created_at,gift_id,expires_at) VALUES(?,?,?,?,?,?,?,?,?,?) RETURNING *', [chat.id, user.id, text, k, file ? file.id : null, reply_to ? toId(reply_to) : null, forward_from || null, now(), gift_id || null, chat.ttl_seconds ? now() + chat.ttl_seconds * 1000 : null]);
+  if (onCreate) { try { await onCreate(m); } catch (e) { await db.run('DELETE FROM messages WHERE id=?', [m.id]); throw e; } }
   // the sender has implicitly read and received everything up to their own message
   await db.run('UPDATE members SET last_read_id=GREATEST(last_read_id,?), last_delivered_id=GREATEST(last_delivered_id,?) WHERE chat_id=? AND user_id=?', [m.id, m.id, chat.id, user.id]);
   const out = await msgOut(m, user.id);
@@ -244,7 +246,7 @@ async function createMessage(chat, user, { text, kind, file_id, reply_to, forwar
   for (const uid of memberIds) {
     sendTo(uid, { t: 'message', message: out });
     if (uid !== user.id && isOnline(uid)) await markDelivered(chat.id, uid, m.id);   // reached an open device
-    else if (uid !== user.id && hooks.push && m.kind !== 'call' && m.kind !== 'sys') {
+    else if (uid !== user.id && hooks.push && m.kind !== 'call' && m.kind !== 'sys' && !(hooks.pushMuted && await hooks.pushMuted(uid, chat, m, out.reply ? out.reply.owner_id : null))) {
       // nobody is connected: a push wakes the phone. The text is not sent unless PUSH_INCLUDE_TEXT=1.
       const secret = !!chat.secret;
       const preview = secret ? 'Новое секретное сообщение' : process.env.PUSH_INCLUDE_TEXT === '1' && m.kind === 'text' ? String(m.text).slice(0, 80) : (m.kind === 'gift' ? 'Тебе подарили подарок' : 'Новое сообщение');
@@ -923,8 +925,9 @@ router.post('/chats/:id/members', async (req, res) => {
   const u = await getUser((req.body || {}).user_id);
   if (!u || u.banned || await isBlocked(u.id, req.user.id)) return fail(res, 404, 'not_found');
   if (u.rank !== 'OWNER' && hooks.isBanned && await hooks.isBanned(r.c.id, u.id)) return fail(res, 403, 'banned_from_chat');
-  await db.run("INSERT INTO members(chat_id,user_id,role,joined_at) VALUES(?,?, 'member', ?) ON CONFLICT DO NOTHING", [r.c.id, u.id, now()]);
+  const added = await db.run("INSERT INTO members(chat_id,user_id,role,joined_at) VALUES(?,?, 'member', ?) ON CONFLICT DO NOTHING", [r.c.id, u.id, now()]);
   await broadcastChat(r.c.id, { t: 'chat_update', chat_id: r.c.id });
+  if (added.changes && u.id !== req.user.id && hooks.push) hooks.push(u.id, { title: 'Приглашение', body: req.user.display_name + ' добавил(а) тебя в «' + (r.c.title || 'чат') + '»', tag: 'invite' + r.c.id, data: { type: 'invite', chat_id: String(r.c.id) } });
   res.json({ ok: true });
 });
 router.delete('/chats/:id/members/:uid', async (req, res) => {
@@ -1004,7 +1007,7 @@ async function loadMsg(req, res) {
 router.patch('/messages/:id', async (req, res) => {
   const r = await loadMsg(req, res); if (!r) return;
   if (r.m.sender_id !== req.user.id) return fail(res, 403, 'forbidden');
-  if (r.m.kind === 'gift' || r.m.kind === 'call') return fail(res, 400, 'not_editable');
+  if (r.m.kind === 'gift' || r.m.kind === 'call' || r.m.kind === 'sys' || r.m.kind === 'poll') return fail(res, 400, 'not_editable');
   const text = String((req.body || {}).text || '').slice(0, 4000);
   if (!text.trim() && !r.m.file_id) return fail(res, 400, 'empty');
   await db.run('UPDATE messages SET text=?, edited_at=? WHERE id=?', [text, now(), r.m.id]);
@@ -1033,7 +1036,7 @@ router.post('/messages/:id/react', async (req, res) => {
 });
 router.post('/messages/:id/forward', async (req, res) => {
   const r = await loadMsg(req, res); if (!r) return;
-  if (r.m.kind === 'gift' || r.m.kind === 'call' || r.m.kind === 'sys') return fail(res, 400, 'not_forwardable');
+  if (r.m.kind === 'gift' || r.m.kind === 'call' || r.m.kind === 'sys' || r.m.kind === 'poll') return fail(res, 400, 'not_forwardable');
   if (r.c.secret) return fail(res, 403, 'secret_no_forward');
   const target = await db.get('SELECT * FROM chats WHERE id=?', [(req.body || {}).chat_id]);
   if (!target) return fail(res, 404, 'not_found');
@@ -1047,6 +1050,8 @@ router.post('/messages/:id/forward', async (req, res) => {
     await db.run('INSERT INTO files(id,owner_id,name,mime,size,created_at,data) SELECT ?,?,name,mime,size,?,data FROM files WHERE id=?', [fid, req.user.id, now(), r.m.file_id]);
   }
   const kind = r.m.kind === 'voice' ? 'voice' : undefined;
+  const comment = String((req.body || {}).comment || '').trim().slice(0, 1000);
+  if (comment) { const cm = await createMessage(target, req.user, { text: comment }); if (cm.error) return fail(res, 400, cm.error); }
   const out = await createMessage(target, req.user, { text: r.m.text, kind, file_id: fid, forward_from: sender.display_name });
   if (out.error) return fail(res, 400, out.error);
   res.json(out);
@@ -1334,6 +1339,7 @@ require('./moderation')(ctx);
 require('./secret')(ctx);
 require('./reports')(ctx);
 require('./bots')(ctx);
+require('./extras')(ctx);
 require('./push')(ctx);
 const calls = require('./calls')(ctx);
 router.use('/panel', panel);
@@ -1449,4 +1455,4 @@ if (require.main === module) {
   for (const sig of ['SIGTERM', 'SIGINT']) process.once(sig, () => { stop().finally(() => process.exit(0)); setTimeout(() => process.exit(0), 8000).unref(); });
 }
 process.on('unhandledRejection', (e) => console.error('[unhandledRejection]', e && e.message || e));
-module.exports = { app, server, start, stop, resetLimits: () => buckets.clear(), SETUP_CODE: () => SETUP_CODE };
+module.exports = { app, server, start, stop, resetLimits: () => buckets.clear(), hooks, SETUP_CODE: () => SETUP_CODE };

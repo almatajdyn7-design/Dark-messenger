@@ -1,4 +1,4 @@
-# DARK MESSENGER 0.4.0
+# DARK MESSENGER 0.5.0
 
 Мессенджер в чёрно-графитовом стиле с неоново-зелёными акцентами: сервер (Node.js + PostgreSQL), веб-клиент (PWA) и приложение для Android.
 
@@ -59,8 +59,8 @@ TEST_DATABASE_URL=postgres://localhost/dm_test npm test
 DATABASE_URL=postgres://localhost/dm_e2e ACCESS_TOKEN_TTL_MS=4000 npm start &
 npm run e2e
 npm run e2e:gifts    # подарки и звонки (Chromium с фейковой камерой)
-TEST_DATABASE_URL=postgres://localhost/dm_test npm run test:v4   # новые функции 0.4.0
-npm run e2e:v4       # экраны 0.4.0 в браузере
+TEST_DATABASE_URL=postgres://localhost/dm_test npm run test:v4   # новые функции 0.5.0
+npm run e2e:v4       # экраны 0.5.0 в браузере
 ```
 
 ## Конфигурация

@@ -104,7 +104,7 @@
     const actBtn = h('button', { class: 'send', type: 'button' });
     const fileIn = h('input', { type: 'file', hidden: true });
     const composer = h('div', { class: 'composer gut' },
-      h('button', { class: 'icon-btn', type: 'button', 'aria-label': 'Прикрепить файл', onclick: () => fileIn.click() }, DM.icon('clip')),
+      h('button', { class: 'icon-btn', type: 'button', 'aria-label': 'Прикрепить', onclick: () => (DM.attachMenu ? DM.attachMenu(() => fileIn.click()) : fileIn.click()) }, DM.icon('clip')),
       h('button', { class: 'icon-btn giftbtn', type: 'button', 'aria-label': 'Подарок', onclick: () => V.chat && V.chat.type === 'dm' && V.chat.peer ? DM.giftFlow(V.chat.peer) : DM.toast('Подарки можно дарить в личных чатах') }, DM.icon('gift')),
       ta, actBtn);
     const bottom = h('div'); bottom.appendChild(composer);
@@ -220,7 +220,8 @@
       else b.appendChild(h('button', { class: 'filecard', type: 'button', onclick: (e) => { stop(e); DM.downloadFile(m.file); } }, DM.icon('file'), h('div', null, h('div', null, m.file.name), h('small', { style: 'color:var(--muted)' }, DM.size(m.file.size)))));
     }
     if (m.kind === 'gift' && m.gift) b.appendChild(DM.giftCard(m.gift, m));
-    if (m.text) b.appendChild(h('div', null, m.text));
+    if (m.kind === 'poll' && m.poll && DM.pollView) b.appendChild(DM.pollView(m));
+    else if (m.text) b.appendChild(h('div', null, m.text));
     const foot = h('div', { class: 'foot' }, m.edited_at ? 'изменено' : null, m.expires_at ? h('span', { class: 'ttl', title: 'Исчезнет' }, '⏱') : null, DM.fmtTime(m.created_at));
     if (mine) {
       // sending → sent → delivered → read
@@ -327,8 +328,7 @@
 
   async function sendFile(file, name, kind) {
     try {
-      DM.toast('Загрузка…');
-      const up = await DM.api('POST', '/files?name=' + encodeURIComponent(name), undefined, file);
+      const up = DM.upload ? await DM.upload('/files?name=' + encodeURIComponent(name), file, name) : (DM.toast('Загрузка…'), await DM.api('POST', '/files?name=' + encodeURIComponent(name), undefined, file));
       const caption = kind ? '' : V.ta.value.trim();
       const r = await DM.post('/chats/' + V.id + '/messages', { text: caption, file_id: up.file.id, kind, reply_to: V.reply ? V.reply.id : undefined });
       addMsg(r.message); if (!kind) { V.ta.value = ''; } V.reply = null; updateBar(); V.setBtn();
@@ -364,7 +364,9 @@
       h('div', { class: 'emojis' }, EMOJI.map((e) => h('button', { type: 'button', onclick: () => { sh.close(); react(m, e); } }, e))),
       canWrite ? DM.option('Ответить', () => { sh.close(); setReply(m); }) : null,
       m.text && m.kind !== 'gift' && !c.secret ? DM.option('Копировать текст', async () => { sh.close(); try { await navigator.clipboard.writeText(m.text); DM.toast('Скопировано'); } catch (e) { DM.toast('Не удалось скопировать'); } }) : null,
-      m.kind !== 'gift' && !c.secret ? DM.option('Переслать', () => { sh.close(); forwardTo(m); }) : null,
+      m.kind !== 'gift' && m.kind !== 'poll' && !c.secret ? DM.option('Переслать', () => { sh.close(); forwardTo(m); }) : null,
+      !c.secret && !['gift', 'poll', 'sys', 'call'].includes(m.kind) ? DM.option('⭐ В избранное', async () => { sh.close(); try { const r = await DM.post('/saved', { message_id: m.id }); DM.toast(r.already ? 'Уже в избранном' : 'Сохранено в избранное'); } catch (e) { DM.toast(DM.errText(e)); } }) : null,
+      m.kind === 'poll' && m.poll && !m.poll.closed && (mine || admin) ? DM.option('Закрыть опрос', () => { sh.close(); DM.confirmSheet('Закрыть опрос? Голосовать больше будет нельзя.', async () => { await DM.post('/polls/' + m.poll.id + '/close'); }); }) : null,
       m.kind === 'gift' && m.gift ? DM.option('Открыть подарок', () => { sh.close(); DM.giftSheet(m.gift.id); }) : null,
       (c.type === 'dm' || admin) ? DM.option(c.pinned && c.pinned.id === m.id ? 'Открепить' : 'Закрепить', async () => {
         sh.close();
@@ -378,15 +380,16 @@
 
   function forwardTo(m) {
     const list = DM.chats.filter((c) => !(c.type === 'channel' && c.my_role === 'member') && !(c.type === 'dm' && c.blocked));
-    const sh = DM.sheet('Переслать в…', list.length ? h('div', null, list.map((c) => h('button', { class: 'row', type: 'button', onclick: async () => {
-      try { await DM.post('/messages/' + m.id + '/forward', { chat_id: c.id }); sh.close(); DM.toast('Переслано: ' + c.title); } catch (e) { DM.toast(DM.errText(e)); }
+    const comment = h('input', { type: 'text', maxlength: 1000, placeholder: 'Свой комментарий (необязательно)', 'aria-label': 'Комментарий к пересылке', style: 'margin-bottom:8px' });
+    const sh = DM.sheet('Переслать в…', list.length ? h('div', null, comment, list.map((c) => h('button', { class: 'row', type: 'button', onclick: async () => {
+      try { await DM.post('/messages/' + m.id + '/forward', { chat_id: c.id, comment: comment.value.trim() || undefined }); sh.close(); DM.toast('Переслано: ' + c.title); } catch (e) { DM.toast(DM.errText(e)); }
     } }, DM.avatar(c.type === 'dm' ? c.peer : { display_name: c.title }, 'sm'), h('div', { class: 'meta' }, h('b', null, h('span', { class: 't' }, c.title)))))) : h('p', { class: 'note' }, 'Нет чатов, куда можно переслать.'));
   }
 
   /* ---------------- info sheets ---------------- */
   async function chatInfo() {
     if (!V || !V.chat) return;
-    if (V.chat.type === 'dm') return V.chat.peer && DM.userCard(V.chat.peer.id);
+    if (V.chat.type === 'dm') return V.chat.peer && (DM.dmInfo ? DM.dmInfo(V.chat) : DM.userCard(V.chat.peer.id));
     try { const d = await DM.get('/chats/' + V.id); V.chat = d.chat; } catch (e) { return DM.toast(DM.errText(e)); }
     const c = V.chat, admin = c.my_role === 'owner' || c.my_role === 'admin', owner = c.my_role === 'owner';
     const content = h('div', { class: 'stack' });
@@ -404,6 +407,7 @@
       } }, 'Сохранить'));
       content.appendChild(err);
       if (admin) content.appendChild(h('button', { class: 'btn block', type: 'button', onclick: () => addMember(c, async () => { const d = await DM.get('/chats/' + c.id); Object.assign(c, d.chat); draw(); }) }, 'Добавить участника'));
+      DM.chatPrefsBlock(c, content, async () => { const d = await DM.get('/chats/' + c.id); Object.assign(c, d.chat); draw(); });
       DM.chatStaffBlock(c, content, async () => { const d = await DM.get('/chats/' + c.id); Object.assign(c, d.chat); draw(); });
       content.appendChild(h('div', { class: 'sec' }, 'Участники'));
       (c.members || []).forEach((u) => content.appendChild(h('button', { class: 'row', type: 'button', onclick: () => memberMenu(c, u, owner, admin, async () => { const d = await DM.get('/chats/' + c.id); Object.assign(c, d.chat); draw(); }) },
@@ -489,7 +493,7 @@
     if (!c) DM.refreshChats();
     else { c.last = m; if (mine && c.peer_delivered != null) { /* own message echoed from another device */ } if (!mine && !viewing) c.unread = (c.unread || 0) + 1; DM.sortChats(); DM.updateBadge(); DM.renderChatList && DM.renderChatList(); }
     if (V && V.id === m.chat_id) { addMsg(m); if (!mine) markRead(); }
-    if (!mine && !viewing) DM.notify(m.sender.display_name + (c && c.type !== 'dm' ? ' · ' + c.title : ''), DM.preview(m).replace(/^Вы: /, ''), 'chat' + m.chat_id);
+    if (!mine && !viewing && !(DM.chatQuiet && DM.chatQuiet(m))) DM.notify(m.sender.display_name + (c && c.type !== 'dm' ? ' · ' + c.title : ''), DM.preview(m).replace(/^Вы: /, ''), 'chat' + m.chat_id);
   };
   W.message_edit = (d) => {
     const m = d.message, c = DM.chats.find((x) => x.id === m.chat_id);

@@ -97,6 +97,7 @@ window.DM = { me: null, config: {}, chats: [], tab: 'chats', typing: {}, unreadT
     if (!m) return 'Нет сообщений';
     const who = m.sender && DM.me && m.sender.id === DM.me.id ? 'Вы: ' : '';
     if (m.kind === 'gift') return who + '🎁 Подарок' + (m.gift ? ' «' + m.gift.type.name + '»' : '');
+    if (m.kind === 'poll') return who + '📊 ' + (m.text || 'Опрос');
     if (m.kind === 'call') return '📞 ' + (DM.callLabel ? DM.callLabel(m).text : 'Звонок');
     const k = { image: '🖼 Фото', video: '🎞 Видео', voice: '🎤 Голосовое', audio: '🎵 Аудио', file: '📎 ' + (m.file ? m.file.name : 'Файл') }[m.kind];
     return who + (k ? (m.text ? k + ' ' + m.text : k) : m.text);

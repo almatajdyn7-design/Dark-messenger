@@ -182,7 +182,7 @@
     ui.actions.appendChild(h('button', { class: 'icon-btn', type: 'button', 'aria-label': 'Новый чат', onclick: newChatMenu }, DM.icon('plus')));
     searchBox = h('input', { type: 'search', placeholder: 'Поиск: чаты, люди, сообщения', 'aria-label': 'Поиск', style: 'margin-bottom:6px' });
     listBox = h('div');
-    ui.main.appendChild(searchBox); ui.main.appendChild(listBox);
+    ui.main.appendChild(searchBox); if (DM.folderBar) ui.main.appendChild(DM.folderBar()); ui.main.appendChild(listBox);
     let t; searchBox.addEventListener('input', () => { clearTimeout(t); t = setTimeout(globalSearch, 250); });
     DM.renderChatList();
   }
@@ -191,7 +191,7 @@
     const peer = c.peer;
     return h('button', { class: 'row', type: 'button', onclick: () => DM.openChat(c.id) },
       DM.avatar(c.type === 'dm' ? peer : { display_name: c.title }),
-      h('div', { class: 'meta' }, h('b', null, h('span', { class: 't' }, c.title), c.type === 'channel' ? h('span', { class: 'pill mute' }, 'канал') : null, peer ? DM.rankPill(peer) : null),
+      h('div', { class: 'meta' }, h('b', null, h('span', { class: 't' }, c.title), DM.chatMarks ? DM.chatMarks(c) : null, c.type === 'channel' ? h('span', { class: 'pill mute' }, 'канал') : null, peer ? DM.rankPill(peer) : null),
         h('small', null, (DM.typing[c.id] && Date.now() - DM.typing[c.id].t < 3500) ? 'печатает…' : (c.type !== 'dm' && c.last && c.last.sender.id !== DM.me.id ? c.last.sender.display_name + ': ' : '') + DM.preview(c.last))),
       h('div', { class: 'side' }, h('span', null, c.last ? DM.fmtListTime(c.last.created_at) : ''), c.unread ? h('span', { class: 'badge' }, c.unread) : null));
   }
@@ -200,7 +200,8 @@
     if (DM.tab !== 'chats' || !listBox || !listBox.isConnected || (searchBox && searchBox.value.trim().length >= 2)) return;
     DM.clear(listBox);
     if (!DM.chats.length) listBox.appendChild(h('div', { class: 'note', style: 'text-align:center;padding:40px 10px' }, 'Чатов пока нет. Нажми «+», найди человека по имени или @логину и напиши ему.'));
-    DM.chats.forEach((c) => listBox.appendChild(chatRow(c)));
+    (DM.visibleChats ? DM.visibleChats() : DM.chats).forEach((c) => listBox.appendChild(chatRow(c)));
+    if (DM.chats.length && !listBox.firstChild) listBox.appendChild(h('div', { class: 'note', style: 'text-align:center;padding:30px 10px' }, 'В этой папке пока нет чатов.'));
   };
 
   async function globalSearch() {

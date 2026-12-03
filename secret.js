@@ -6,6 +6,7 @@
 // What it is NOT: end-to-end encryption. The server still stores the messages until they expire, so the server owner can technically read them.
 
 const TTL_CHOICES = [null, 30, 300, 3600, 86400, 604800];
+const AUTO_CHOICES = [null, 3600, 86400, 604800, 2592000];   // auto-delete in ordinary chats: 1 hour, 1 day, 7 days, 30 days
 
 module.exports = function secret(ctx) {
   const { db, router, fail, limited, getUser, sendTo, isBlocked, toId, now, hooks, chatSummary, createMessage, chatMemberIds, memberRow } = ctx;
@@ -34,16 +35,18 @@ module.exports = function secret(ctx) {
   // Either person in a secret chat can change the timer. null = messages stay.
   router.patch('/chats/:id/ttl', route(async (req, res) => {
     const c = await db.get('SELECT * FROM chats WHERE id=?', [toId(req.params.id) || 0]);
-    if (!c || !c.secret) throw new Biz('not_found', 404);
-    if (!await memberRow(c.id, req.user.id)) throw new Biz('not_member', 403);
+    if (!c) throw new Biz('not_found', 404);
+    const mem = await memberRow(c.id, req.user.id);
+    if (!mem) throw new Biz('not_member', 403);
+    if (!c.secret && c.type !== 'dm' && mem.role !== 'owner' && mem.role !== 'admin') throw new Biz('chat_admin_only', 403);   // auto-delete in groups and channels: owner and admins
     const raw = (req.body || {}).ttl_seconds;
     const ttl = raw == null || raw === 0 ? null : Number(raw);
-    if (!TTL_CHOICES.includes(ttl)) throw new Biz('bad_ttl', 400);
+    if (!(c.secret ? TTL_CHOICES : AUTO_CHOICES).includes(ttl)) throw new Biz('bad_ttl', 400);
     if (ttl === c.ttl_seconds) return res.json({ chat: await chatSummary(c, req.user.id) });
     await db.run('UPDATE chats SET ttl_seconds=? WHERE id=?', [ttl, c.id]);
     const nc = await db.get('SELECT * FROM chats WHERE id=?', [c.id]);
     const label = ttl == null ? 'выключены' : ttl < 60 ? ttl + ' сек' : ttl < 3600 ? ttl / 60 + ' мин' : ttl < 86400 ? ttl / 3600 + ' ч' : ttl / 86400 + ' дн';
-    await createMessage(nc, req.user, { text: '⏱ Исчезающие сообщения: ' + label + '.', sys_kind: 'mod' });
+    await createMessage(nc, req.user, { text: (c.secret ? '⏱ Исчезающие сообщения: ' : '🗑 Автоудаление сообщений: ') + label + '.', sys_kind: 'mod' });
     for (const uid of await chatMemberIds(c.id)) sendTo(uid, { t: 'chat_update', chat_id: c.id });
     res.json({ chat: await chatSummary(nc, req.user.id) });
   }));

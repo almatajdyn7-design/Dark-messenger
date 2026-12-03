@@ -266,7 +266,7 @@ const waitFor = async (fn, ms = 4000) => { const t0 = Date.now(); for (;;) { con
     assert.equal((await alice.patch('/chats/' + secret.id + '/ttl', { ttl_seconds: 7 })).body.error, 'bad_ttl');
     const r = await alice.patch('/chats/' + secret.id + '/ttl', { ttl_seconds: 30 }); assert.equal(r.body.chat.ttl_seconds, 30);
     const msgs = (await bob.get('/chats/' + secret.id + '/messages')).body.messages; assert.ok(msgs.some((m) => m.kind === 'sys' && /Исчезающие/.test(m.text)));
-    const normal = (await alice.post('/chats/dm', { user_id: ids.bob })).body.chat; assert.equal((await alice.patch('/chats/' + normal.id + '/ttl', { ttl_seconds: 30 })).status, 404);
+    const normal = (await alice.post('/chats/dm', { user_id: ids.bob })).body.chat; assert.equal((await alice.patch('/chats/' + normal.id + '/ttl', { ttl_seconds: 30 })).body.error, 'bad_ttl');   // ordinary chats have auto-delete (1 h or more), not the short secret timers
   });
   await t('messages in a secret chat expire, are wiped from the database and removed live', async () => {
     const wb = await bob.ws();
